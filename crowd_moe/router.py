@@ -113,18 +113,39 @@ class CosineSigmoidRouter(nn.Module):
 
         aux_losses: list[torch.Tensor] = []
 
-        # 1. Supervised contrastive domain routing loss (Option A 80% domain / 20% replay training)
+        # 1. Supervised contrastive domain routing loss (Option A 80/20 & Phase-2 Affinity Subsets)
         if domain_targets is not None:
-            # domain_targets: [N] or [N, M] float in {0.0, 1.0}
+            # domain_targets: [N] binary in {0.0, 1.0} (1 = target domain/cluster, 0 = general replay)
             tgt = domain_targets.float().to(logits.device)
-            if tgt.ndim == 1:
-                if self.num_local_experts == 1:
-                    tgt = tgt.unsqueeze(-1)
-                else:
-                    # For subset training with a binary sample mask, supervise the mean max logit
-                    tgt = tgt.unsqueeze(-1).expand_as(logits)
-            bce = F.binary_cross_entropy_with_logits(logits, tgt)
-            aux_losses.append(bce)
+            if tgt.ndim == 1 and self.num_local_experts == 1:
+                bce = F.binary_cross_entropy_with_logits(logits, tgt.unsqueeze(-1))
+                aux_losses.append(bce)
+            elif tgt.ndim == 1 and self.num_local_experts > 1:
+                # For multi-expert affinity subsets:
+                #   - Replay tokens (tgt=0): suppress ALL local experts (clean Null-Gate on general text)
+                #   - Domain tokens (tgt=1): activate ONLY Top-k chosen experts per token so experts
+                #     specialize on distinct sub-patterns instead of collapsing into clones!
+                k_sup = min(self.top_k, self.num_local_experts)
+                sel_for_sup = logits + self.load_bias.unsqueeze(0)
+                _, sup_idx = torch.topk(sel_for_sup, k=k_sup, dim=-1)
+                topk_logits = torch.gather(logits, dim=-1, index=sup_idx)
+
+                pos_mask = tgt > 0.5
+                neg_mask = ~pos_mask
+                sub_losses: list[torch.Tensor] = []
+                if pos_mask.any():
+                    sub_losses.append(
+                        F.binary_cross_entropy_with_logits(topk_logits[pos_mask], torch.ones_like(topk_logits[pos_mask]))
+                    )
+                if neg_mask.any():
+                    sub_losses.append(
+                        F.binary_cross_entropy_with_logits(logits[neg_mask], torch.zeros_like(logits[neg_mask]))
+                    )
+                if sub_losses:
+                    aux_losses.append(torch.stack(sub_losses).mean())
+            else:
+                bce = F.binary_cross_entropy_with_logits(logits, tgt)
+                aux_losses.append(bce)
 
         # 2. Optional Phase-2 repulsion against non-local global keys (keeps global geometry clean!)
         if self.training and self.global_keys is not None and self.repulsion_weight > 0.0:
