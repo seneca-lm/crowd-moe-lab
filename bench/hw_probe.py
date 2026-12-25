@@ -110,6 +110,7 @@ def main() -> None:
             assert out.loss is not None
             out.loss.backward()
             opt.step()
+            model.step_load_balance()
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             step_times.append(time.perf_counter() - t0)

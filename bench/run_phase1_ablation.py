@@ -272,6 +272,7 @@ def run_phase2_drift_ablation(
                 out.loss.backward()
                 torch.nn.utils.clip_grad_norm_(m.delta_banks.parameters(), 1.0)
                 opt.step()
+                m.step_load_balance()
 
             p = out_dir / f"phase2_{mode}_sub{idx}.safetensors"
             save_expert_package(

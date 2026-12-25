@@ -344,8 +344,9 @@ def test_9_phase2_affinity_subset_and_overlapping_diloco_avg():
     for bank in worker_b.delta_banks.values():
         bank.router.set_global_keys(global_keys)
 
-    # Run a few local steps on each worker -> verify repulsion loss & DeepSeek load_bias update
+    # Run a few local steps on each worker WITH grad checkpointing ON -> verify repulsion & DeepSeek load_bias
     for w, seed in ((worker_a, 1), (worker_b, 2)):
+        w.gradient_checkpointing_enable()
         w.train()
         opt = torch.optim.AdamW(w.get_expert_optimizer_groups(weight_lr=1e-3, gate_lr=5e-3, router_lr=5e-3))
         x = torch.randint(4, cfg.vocab_size, (4, 24))
@@ -355,6 +356,7 @@ def test_9_phase2_affinity_subset_and_overlapping_diloco_avg():
             assert out.router_aux_loss is not None
             out.loss.backward()
             opt.step()
+            w.step_load_balance()
 
     first_bank_a = next(iter(worker_a.delta_banks.values()))
     assert first_bank_a.router.load_bias.abs().sum().item() > 0.0, "DeepSeek bias balance did not update!"

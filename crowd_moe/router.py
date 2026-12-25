@@ -68,11 +68,27 @@ class CosineSigmoidRouter(nn.Module):
 
         # DeepSeek-V3 auxiliary-loss-free selection bias (not added to output gate weights)
         self.register_buffer("load_bias", torch.zeros(self.num_local_experts, dtype=torch.float32))
+        self.register_buffer("_accum_load", torch.zeros(self.num_local_experts, dtype=torch.float32), persistent=False)
+        self._accum_steps: int = 0
         ids = list(range(self.num_local_experts)) if global_expert_ids is None else list(global_expert_ids)
         self.register_buffer("global_expert_ids", torch.tensor(ids, dtype=torch.long))
 
         # Optional frozen global key bank for Phase-2 subset-vs-global contrastive repulsion
         self.register_buffer("global_keys", None, persistent=False)
+
+    def step_load_balance(self) -> None:
+        """Applies accumulated DeepSeek-V3 bias update once per optimizer step (100% grad-checkpoint safe)."""
+        if self._accum_steps <= 0 or self.num_local_experts <= 1 or self.balance_gamma <= 0.0:
+            self._accum_load.zero_()
+            self._accum_steps = 0
+            return
+        with torch.no_grad():
+            mean_load = self._accum_load / float(self._accum_steps)
+            target_load = float(min(self.top_k, self.num_local_experts)) / float(self.num_local_experts)
+            delta_b = self.balance_gamma * torch.sign(target_load - mean_load)
+            self.load_bias.add_(delta_b).clamp_(-2.0, 2.0)
+            self._accum_load.zero_()
+            self._accum_steps = 0
 
     def set_global_keys(self, global_keys: torch.Tensor | None) -> None:
         """Attaches the full global router matrix `[N_global, D]` (kept frozen for repulsion checks)."""
@@ -169,9 +185,9 @@ class CosineSigmoidRouter(nn.Module):
                 per_expert_load = counts
 
             if self.training and update_load_bias and self.num_local_experts > 1 and self.balance_gamma > 0.0:
-                target_load = float(min(self.top_k, self.num_local_experts)) / float(self.num_local_experts)
-                delta_b = self.balance_gamma * torch.sign(target_load - per_expert_load)
-                self.load_bias.add_(delta_b).clamp_(-2.0, 2.0)
+                # Record load stats without mutating `load_bias` mid-forward (preserves grad-checkpoint determinism!)
+                self._accum_load.add_(per_expert_load)
+                self._accum_steps += 1
 
         aux_loss = torch.stack(aux_losses).sum() if aux_losses else None
         return RoutingOutput(

@@ -213,6 +213,7 @@ def main() -> None:
                 [p for p in model.delta_banks.parameters() if p.requires_grad], max_norm=1.0
             )
             opt.step()
+            model.step_load_balance()
 
             if step == 1 or step % args.log_every == 0 or step == args.steps:
                 elapsed = max(1e-6, time.perf_counter() - t0)

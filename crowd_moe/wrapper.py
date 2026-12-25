@@ -70,6 +70,11 @@ class CrowdV17DeltaMoE(nn.Module):
     def set_engram_cpu_offload(self, enabled: bool) -> None:
         self.anchor.set_engram_cpu_offload(enabled)
 
+    def step_load_balance(self) -> None:
+        """Applies DeepSeek-V3 bias load-balancing updates across all router banks after `opt.step()`."""
+        for bank in self.delta_banks.values():
+            bank.router.step_load_balance()
+
     def gradient_checkpointing_enable(self) -> None:
         self.anchor.gradient_checkpointing_enable()
 
