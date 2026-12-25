@@ -470,7 +470,14 @@ def test_12_ortho_stale_geometry():
     delta_pos = torch.tensor([4.0, 3.0, 0.0, 0.0])
     clean_p, _ = project_stale_delta(delta_pos, drift, lag=16, cfg=StalenessConfig(method="ortho_stale", half_steps=16.0))
     assert abs(clean_p[0].item() - 2.0) < 1e-6 and abs(clean_p[1].item() - 3.0) < 1e-6, f"Unexpected pos damping: {clean_p}"
-    print("[PASS 12] OrthoStale Geometric Projection (Zero Undo + 100% Fresh Orthogonal Preserved) OK")
+    # Verify AsyncServerAggregator across all new v2 methods (`dc_asgd`, `neuron_cos_gate`, `use_outer_nesterov`)
+    from crowd_moe.staleness import AsyncServerAggregator
+    for meth, nest in (("dc_asgd", True), ("neuron_cos_gate", False), ("exp_damp", True)):
+        srv = AsyncServerAggregator({"w": torch.randn(1, 8, 4)}, StalenessConfig(method=meth, use_outer_nesterov=nest))
+        srv.apply_delta(0, {"w": torch.randn(1, 8, 4) * 0.1})
+        srv.apply_delta(0, {"w": torch.randn(1, 8, 4) * 0.1})
+        assert torch.isfinite(srv.master["w"]).all()
+    print("[PASS 12] OrthoStale, DC-ASGD, NeuronGate & Outer Nesterov Aggregator Checks OK")
 
 
 def test_13_sota_sidecars_identity_and_cache_parity():

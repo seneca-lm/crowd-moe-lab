@@ -211,7 +211,7 @@ class AsyncServerAggregator:
                 ortho_list.append(diag["ortho_frac"])
                 scale_list.append(diag["eff_scale"])
 
-            if cfg.method == "ortho_nesterov" or cfg.use_outer_nesterov:
+            if self.cfg.method == "ortho_nesterov" or self.cfg.use_outer_nesterov:
                 beta = self.cfg.nesterov_beta
                 self.velocity[k].mul_(beta).add_(clean)
                 update = clean + beta * self.velocity[k]
