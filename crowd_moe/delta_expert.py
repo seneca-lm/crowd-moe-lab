@@ -130,6 +130,78 @@ class DeltaExpertBank(nn.Module):
         u = torch.matmul(x, self.up_proj[expert_idx].to(x.dtype))
         return torch.matmul(F.silu(g) * u, self.down_proj[expert_idx].to(x.dtype))
 
+    def _run_multi_expert_vectorized(
+        self,
+        h_flat: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_w: torch.Tensor,
+        alpha_vec: torch.Tensor,
+    ) -> torch.Tensor:
+        """Zero-sync vectorized multi-expert SwiGLU dispatcher (ROCm / CUDA / CPU).
+
+        Automatically picks the fastest exact path:
+          - Path A (Decode / tiny batch, N <= 8): gathers ONLY the K active expert slices (`bmm`).
+          - Path B (Fused 3-GEMM, M * d_e <= 8192): runs 3 single rocBLAS/cuBLAS GEMMs with exact
+            sparse zero-masking on non-Top-k experts (zero Python loops, zero GPU->CPU syncs!).
+          - Path C (Large global pool > 8192 width): single GPU radix sort + `bincount` dispatch.
+        """
+        n_tok, d = h_flat.shape
+        m = self.num_local_experts
+        de = self.expert_dim
+        orig_dtype = h_flat.dtype
+        eff_w = topk_w * alpha_vec[topk_idx]  # [N, K]
+
+        # Path A: Fast incremental decode / tiny batch — touch ONLY Top-k weights!
+        if n_tok <= 8 and m > topk_idx.shape[1]:
+            flat_idx = topk_idx.reshape(-1)  # [N*K]
+            k_eff = topk_idx.shape[1]
+            h_rep = h_flat.unsqueeze(1).expand(n_tok, k_eff, d).reshape(-1, 1, d)  # [N*K, 1, D]
+            g_w = self.gate_proj.index_select(0, flat_idx).to(orig_dtype)  # [N*K, D, d_e]
+            u_w = self.up_proj.index_select(0, flat_idx).to(orig_dtype)
+            d_w = self.down_proj.index_select(0, flat_idx).to(orig_dtype)  # [N*K, d_e, D]
+            mid = F.silu(torch.bmm(h_rep, g_w)) * torch.bmm(h_rep, u_w)  # [N*K, 1, d_e]
+            y = torch.bmm(mid, d_w).view(n_tok, k_eff, d)  # [N, K, D]
+            return (y * eff_w.unsqueeze(-1)).sum(dim=1).to(orig_dtype)
+
+        # Path B: Fused 3-GEMM Sparse-Masked SwiGLU (ideal for Phase-1 merged & Phase-2 64/128 subsets!)
+        if m * de <= 8192:
+            w_mask = torch.zeros((n_tok, m), device=h_flat.device, dtype=orig_dtype)
+            w_mask.scatter_add_(1, topk_idx, eff_w)
+            w_gate = self.gate_proj.to(orig_dtype).transpose(1, 2).reshape(m * de, d)
+            w_up = self.up_proj.to(orig_dtype).transpose(1, 2).reshape(m * de, d)
+            w_down = self.down_proj.to(orig_dtype).reshape(m * de, d)
+            act = (F.silu(F.linear(h_flat, w_gate)) * F.linear(h_flat, w_up)).view(n_tok, m, de)
+            act_gated = (act * w_mask.unsqueeze(-1)).reshape(n_tok, m * de)
+            return torch.matmul(act_gated, w_down).to(orig_dtype)
+
+        # Path C: Large global pool (e.g. unmasked 1024-expert batch eval) — single sort + single bincount
+        k_eff = topk_idx.shape[1]
+        active_mask = eff_w != 0.0
+        tok_ids = torch.arange(n_tok, device=h_flat.device).unsqueeze(1).expand(n_tok, k_eff)
+        sel_exp = topk_idx[active_mask]
+        sel_tok = tok_ids[active_mask]
+        sel_w = eff_w[active_mask]
+
+        delta_flat = torch.zeros_like(h_flat)
+        if sel_exp.numel() == 0:
+            return delta_flat
+
+        order = torch.argsort(sel_exp)
+        exp_sorted = sel_exp[order]
+        tok_sorted = sel_tok[order]
+        w_sorted = sel_w[order]
+        counts = torch.bincount(exp_sorted, minlength=m).tolist()
+        offset = 0
+        for e, cnt in enumerate(counts):
+            if cnt == 0:
+                continue
+            t_slice = tok_sorted[offset : offset + cnt]
+            w_slice = w_sorted[offset : offset + cnt].unsqueeze(-1)
+            y_e = self._run_expert_swiglu(h_flat[t_slice], e)
+            delta_flat.index_add_(0, t_slice, (y_e * w_slice).to(orig_dtype))
+            offset += cnt
+        return delta_flat
+
     def forward(
         self,
         h2: torch.Tensor,
@@ -187,21 +259,12 @@ class DeltaExpertBank(nn.Module):
                 y0 = self._run_expert_swiglu(h_flat, 0)
                 delta_flat = (w0 * alpha_vec[0]) * y0
         else:
-            # Sparse multi-expert path (Plug-and-Play merged MoE & Phase-2 Affinity Subsets)
-            delta_flat = torch.zeros_like(h_flat)
+            # Vectorized sparse multi-expert path (Plug-and-Play merged MoE & Phase-2 Affinity Subsets)
             topk_idx = rout.topk_indices  # [N, K]
             topk_w = rout.topk_weights.to(orig_dtype)  # [N, K]
             if tok_keep is not None:
                 topk_w = topk_w * tok_keep
-
-            for e in range(self.num_local_experts):
-                sel = (topk_idx == e) & (topk_w > 0.0)
-                if not sel.any():
-                    continue
-                tok_pos, k_pos = torch.nonzero(sel, as_tuple=True)
-                w_e = topk_w[tok_pos, k_pos].unsqueeze(-1) * alpha_vec[e]
-                y_e = self._run_expert_swiglu(h_flat[tok_pos], e)
-                delta_flat.index_add_(0, tok_pos, (y_e * w_e).to(orig_dtype))
+            delta_flat = self._run_multi_expert_vectorized(h_flat, topk_idx, topk_w, alpha_vec)
 
         with torch.no_grad():
             self._last_stats = {

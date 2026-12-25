@@ -398,6 +398,51 @@ def test_10_gpu_lock_portable():
     print("[PASS 10] SENECA-compatible GpuFileLock portable check OK")
 
 
+def test_11_vectorized_dispatcher_exact_parity():
+    """Verifies Path A (decode N<=8) and Path B (Fused 3-GEMM) match naive sparse loop exactly + zero inactive grads."""
+    from crowd_moe.delta_expert import DeltaExpertBank
+
+    torch.manual_seed(404)
+    dcfg = DeltaExpertConfig(expert_dim=32, num_local_experts=12, top_k=3, null_threshold=0.0)
+    bank = DeltaExpertBank(hidden_size=64, cfg=dcfg).eval()
+    with torch.no_grad():
+        nn.init.normal_(bank.down_proj, mean=0.0, std=0.05)
+
+    for n_tok in (4, 32):
+        h = torch.randn(n_tok, 64)
+        topk_idx = torch.stack([torch.randperm(12)[:3] for _ in range(n_tok)], dim=0)
+        topk_w = torch.rand(n_tok, 3)
+        topk_w[0, 2] = 0.0  # Test Null-Gate masking too
+        alpha_vec = 2.0 * torch.tanh(0.5 * bank.alpha[:, 0])
+
+        # Reference naive loop
+        ref = torch.zeros_like(h)
+        for e in range(12):
+            sel = (topk_idx == e) & (topk_w > 0.0)
+            if not sel.any():
+                continue
+            tp, kp = torch.nonzero(sel, as_tuple=True)
+            we = (topk_w[tp, kp] * alpha_vec[e]).unsqueeze(-1)
+            ref.index_add_(0, tp, bank._run_expert_swiglu(h[tp], e) * we)
+
+        vec = bank._run_multi_expert_vectorized(h, topk_idx, topk_w, alpha_vec)
+        diff = (ref - vec).abs().max().item()
+        assert diff < 1e-5, f"Vectorized dispatcher parity failed for N={n_tok}: diff={diff}"
+
+    # Verify inactive expert (expert #11 never routed) receives EXACTLY ZERO gradient under Fused 3-GEMM!
+    bank.train()
+    h_g = torch.randn(16, 64)
+    idx_no11 = torch.randint(0, 11, (16, 3))
+    w_no11 = torch.ones(16, 3)
+    alpha_vec = 2.0 * torch.tanh(0.5 * bank.alpha[:, 0])
+    out = bank._run_multi_expert_vectorized(h_g, idx_no11, w_no11, alpha_vec)
+    out.pow(2).mean().backward()
+    assert bank.gate_proj.grad[11].abs().max().item() == 0.0, "Inactive expert leaked gate_proj grad!"
+    assert bank.up_proj.grad[11].abs().max().item() == 0.0, "Inactive expert leaked up_proj grad!"
+    assert bank.down_proj.grad[11].abs().max().item() == 0.0, "Inactive expert leaked down_proj grad!"
+    print("[PASS 11] Vectorized 3-GEMM & Decode Dispatcher Exact Parity + Zero Inactive Grad OK")
+
+
 def main() -> None:
     test_1_meta_1b_and_hybrid_math()
     test_2_step0_bit_identity()
@@ -409,7 +454,8 @@ def main() -> None:
     test_8_end_to_end_option_a_async_train_and_zero_coord_merge()
     test_9_phase2_affinity_subset_and_overlapping_diloco_avg()
     test_10_gpu_lock_portable()
-    print("\nALL 10 CROWD-MOE-LAB INVARIANT TESTS PASSED!")
+    test_11_vectorized_dispatcher_exact_parity()
+    print("\nALL 11 CROWD-MOE-LAB INVARIANT TESTS PASSED!")
 
 
 if __name__ == "__main__":
