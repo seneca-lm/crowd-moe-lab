@@ -62,6 +62,7 @@ class CosineSigmoidRouter(nn.Module):
         self.balance_gamma = float(balance_gamma)
         self.repulsion_margin = float(repulsion_margin)
         self.repulsion_weight = float(repulsion_weight)
+        self.multi_label_pos_weight: float | None = None
 
         # Unit-normalized during forward so logit scale is strictly bounded in [-tau, +tau]
         self.keys = nn.Parameter(torch.empty(self.num_local_experts, self.hidden_size))
@@ -153,7 +154,12 @@ class CosineSigmoidRouter(nn.Module):
                 if n_pos > 0 or n_neg > 0:
                     aux_losses.append(weighted_loss)
             else:
-                bce = F.binary_cross_entropy_with_logits(logits, tgt)
+                pw = (
+                    torch.full((logits.shape[-1],), float(self.multi_label_pos_weight), device=logits.device, dtype=torch.float32)
+                    if self.multi_label_pos_weight is not None
+                    else None
+                )
+                bce = F.binary_cross_entropy_with_logits(logits, tgt, pos_weight=pw)
                 aux_losses.append(bce)
 
         # 2. Optional Phase-2 repulsion against non-local global keys (keeps global geometry clean!)
