@@ -1,0 +1,194 @@
+"""Anti-Staleness Aggregators for Decentralized Asynchronous MoE & DiLoCo Training.
+
+Implements and compares:
+  1. `naive_async`    — Raw undamped asynchronous weight delta application.
+  2. `exp_damp`       — CrowdGPT exponential stale damping: w(tau) = 0.5^(tau / half_steps).
+  3. `ortho_stale`    — Negative-Drift Orthogonal Projection: strips the component of a stale
+                        delta opposing cumulative server drift D = theta_t - theta_{t-tau},
+                        damps only redundant parallel overshoot, and preserves 100% of fresh
+                        orthogonal information!
+  4. `ortho_nesterov` — OrthoStale + decoupled outer Nesterov momentum + orthogonal-energy trust.
+  5. `ties_stale`     — Sign-consensus / magnitude-trimmed stale delta filtering.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any
+
+import torch
+
+
+@dataclass
+class StalenessConfig:
+    method: str = "ortho_stale"  # naive_async | exp_damp | ortho_stale | ortho_nesterov | ties_stale
+    half_steps: float = 16.0  # Lag tau where parallel/exp weight decays to 0.5
+    outer_lr: float = 1.0
+    nesterov_beta: float = 0.65
+    ties_trim_frac: float = 0.20  # Trim smallest magnitude noise entries for ties_stale
+    eps: float = 1e-8
+
+
+def _clone_state_fp32(params: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    return {k: v.detach().float().cpu().clone() for k, v in params.items()}
+
+
+def project_stale_delta(
+    delta: torch.Tensor,
+    drift: torch.Tensor,
+    lag: int,
+    cfg: StalenessConfig,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Transforms a single stale parameter delta `delta = theta_local - theta_{t - lag}`
+    given cumulative server drift `drift = theta_t - theta_{t - lag}`.
+
+    Returns `(clean_delta, diagnostics)` where diagnostics track cosine alignment,
+    removed conflict fraction, and preserved orthogonal energy.
+    """
+    d_f = delta.float()
+    dr_f = drift.float()
+    delta_norm = float(d_f.norm().item())
+    drift_norm = float(dr_f.norm().item())
+
+    if delta_norm < cfg.eps:
+        return torch.zeros_like(d_f), {"cos": 0.0, "ortho_frac": 0.0, "eff_scale": 0.0}
+
+    w_exp = 0.5 ** (float(max(0, lag)) / max(1e-6, cfg.half_steps))
+
+    if cfg.method == "naive_async" or lag <= 0 or drift_norm < cfg.eps:
+        return d_f, {"cos": 0.0, "ortho_frac": 1.0, "eff_scale": 1.0}
+
+    cos = float(torch.sum(d_f * dr_f).item() / (delta_norm * drift_norm + cfg.eps))
+
+    if cfg.method == "exp_damp":
+        out = d_f * w_exp
+        return out, {"cos": cos, "ortho_frac": math.sqrt(max(0.0, 1.0 - cos * cos)), "eff_scale": w_exp}
+
+    if cfg.method in ("ortho_stale", "ortho_nesterov"):
+        # Unit server drift direction u = D / ||D||
+        u = dr_f / (drift_norm + cfg.eps)
+        proj = torch.sum(d_f * u)  # scalar <Delta, u>
+        d_para = proj * u
+        d_ortho = d_f - d_para
+
+        # Core geometric rule:
+        #   - If proj < 0 (stale worker trying to UNDO recent server progress): drop parallel component completely!
+        #   - If proj >= 0 (redundant already-taken direction): damp parallel component by w_exp!
+        #   - ALWAYS keep 100% of d_ortho (fresh orthogonal information learned on worker's shard)!
+        if float(proj.item()) < 0.0:
+            clean = d_ortho
+        else:
+            clean = d_ortho + (w_exp * d_para)
+
+        ortho_frac = float(d_ortho.norm().item() / (delta_norm + cfg.eps))
+        if cfg.method == "ortho_nesterov":
+            # Gently downweight updates that were almost purely opposing/redundant (low ortho_frac & high lag)
+            trust = min(1.0, 0.5 + 0.5 * ortho_frac) if lag > 0 else 1.0
+            clean = clean * trust
+        eff_scale = float(clean.norm().item() / (delta_norm + cfg.eps))
+        return clean, {"cos": cos, "ortho_frac": ortho_frac, "eff_scale": eff_scale}
+
+    if cfg.method == "ties_stale":
+        # Keep only top-(1 - trim) magnitudes and zero entries whose sign conflicts with strong drift!
+        flat = d_f.abs().reshape(-1)
+        k_trim = int(flat.numel() * cfg.ties_trim_frac)
+        if k_trim > 0 and k_trim < flat.numel():
+            thresh = torch.kthvalue(flat, k_trim).values
+            mag_mask = d_f.abs() >= thresh
+        else:
+            mag_mask = torch.ones_like(d_f, dtype=torch.bool)
+        # Conflict mask: where drift is active (> median |drift|) and delta opposes its sign
+        dr_med = dr_f.abs().median()
+        conflict = (dr_f.abs() > dr_med) & ((d_f * dr_f) < 0.0)
+        keep = mag_mask & (~conflict)
+        clean = torch.where(keep, d_f, torch.zeros_like(d_f)) * (0.5 + 0.5 * w_exp)
+        eff_scale = float(clean.norm().item() / (delta_norm + cfg.eps))
+        return clean, {"cos": cos, "ortho_frac": float(keep.float().mean().item()), "eff_scale": eff_scale}
+
+    raise ValueError(f"Unknown staleness method: {cfg.method!r}")
+
+
+class AsyncServerAggregator:
+    """Simulated CrowdGPT/SENECA Parameter Server tracking snapshot history for lag-aware updates."""
+
+    def __init__(
+        self,
+        initial_params: dict[str, torch.Tensor],
+        cfg: StalenessConfig,
+        max_history: int = 128,
+    ):
+        self.cfg = cfg
+        self.max_history = int(max_history)
+        self.step: int = 0
+        self.master: dict[str, torch.Tensor] = _clone_state_fp32(initial_params)
+        self.velocity: dict[str, torch.Tensor] = {k: torch.zeros_like(v) for k, v in self.master.items()}
+        self.history: dict[int, dict[str, torch.Tensor]] = {0: _clone_state_fp32(self.master)}
+        self.stats_log: list[dict[str, float]] = []
+
+    def checkout(self) -> tuple[int, dict[str, torch.Tensor]]:
+        """Worker pulls current master weights & round index."""
+        return self.step, _clone_state_fp32(self.master)
+
+    def apply_delta(
+        self,
+        base_step: int,
+        delta: dict[str, torch.Tensor],
+        per_expert_axis0: bool = False,
+    ) -> dict[str, float]:
+        """Applies an asynchronously computed delta `theta_local - theta_{base_step}` to `self.master`."""
+        lag = max(0, self.step - int(base_step))
+        # Find exact snapshot at base_step (or oldest available)
+        snap_step = base_step if base_step in self.history else min(self.history.keys())
+        base_snap = self.history[snap_step]
+
+        cos_list: list[float] = []
+        ortho_list: list[float] = []
+        scale_list: list[float] = []
+
+        for k, d_raw in delta.items():
+            if k not in self.master:
+                continue
+            d_cpu = d_raw.detach().float().cpu()
+            drift = self.master[k] - base_snap[k]
+
+            if per_expert_axis0 and d_cpu.ndim >= 2 and d_cpu.shape[0] > 1:
+                # Project independently per expert slice along dim 0!
+                slices = []
+                for e in range(d_cpu.shape[0]):
+                    c_e, diag = project_stale_delta(d_cpu[e], drift[e], lag, self.cfg)
+                    slices.append(c_e)
+                    if d_cpu[e].norm().item() > 1e-8:
+                        cos_list.append(diag["cos"])
+                        ortho_list.append(diag["ortho_frac"])
+                        scale_list.append(diag["eff_scale"])
+                clean = torch.stack(slices, dim=0)
+            else:
+                clean, diag = project_stale_delta(d_cpu, drift, lag, self.cfg)
+                cos_list.append(diag["cos"])
+                ortho_list.append(diag["ortho_frac"])
+                scale_list.append(diag["eff_scale"])
+
+            if self.cfg.method == "ortho_nesterov":
+                beta = self.cfg.nesterov_beta
+                self.velocity[k].mul_(beta).add_(clean)
+                update = clean + beta * self.velocity[k]
+                self.master[k].add_(update, alpha=self.cfg.outer_lr)
+            else:
+                self.master[k].add_(clean, alpha=self.cfg.outer_lr)
+
+        self.step += 1
+        self.history[self.step] = _clone_state_fp32(self.master)
+        # Prune old snapshots beyond max_history
+        if len(self.history) > self.max_history:
+            oldest = min(self.history.keys())
+            del self.history[oldest]
+
+        summary = {
+            "server_step": float(self.step),
+            "lag": float(lag),
+            "mean_cos": round(sum(cos_list) / max(1, len(cos_list)), 4),
+            "mean_ortho_frac": round(sum(ortho_list) / max(1, len(ortho_list)), 4),
+            "mean_eff_scale": round(sum(scale_list) / max(1, len(scale_list)), 4),
+        }
+        self.stats_log.append(summary)
+        return summary

@@ -588,10 +588,14 @@ class CrowdV17Block(nn.Module):
         deltanet_state: torch.Tensor | None = None,
         use_cache: bool = False,
         delta_module: nn.Module | None = None,
+        attn_film_module: nn.Module | None = None,
         domain_targets: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, Any, torch.Tensor | None]:
         s1 = self.loop_film_attn[loop_idx] if (self.loop_film_attn is not None and loop_idx >= 0) else None
         h = self.norm1(x, scale_mod=s1)
+        attn_film_aux: torch.Tensor | None = None
+        if attn_film_module is not None:
+            h, attn_film_aux = attn_film_module(h, loop_idx=loop_idx, domain_targets=domain_targets)
         v_raw: torch.Tensor | None = None
         next_cache: Any = None
 
@@ -651,6 +655,9 @@ class CrowdV17Block(nn.Module):
             x = x + mlp_out + delta_out
         else:
             x = x + mlp_out
+
+        if attn_film_aux is not None:
+            aux_loss = attn_film_aux if aux_loss is None else (aux_loss + attn_film_aux)
 
         return x, v_raw, next_cache, aux_loss
 
@@ -766,13 +773,15 @@ class CrowdV17Anchor(nn.Module):
         deltanet_state: torch.Tensor | None,
         use_cache: bool,
         delta_module: nn.Module | None = None,
+        attn_film_module: nn.Module | None = None,
         domain_targets: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, Any, torch.Tensor | None]:
         if self.gradient_checkpointing and self.training and not use_cache and not return_v:
-            # Checkpoint only when grads can flow through x or an attached trainable delta module
+            # Checkpoint only when grads can flow through x or an attached trainable module
             delta_trainable = delta_module is not None and any(p.requires_grad for p in delta_module.parameters())
+            film_trainable = attn_film_module is not None and any(p.requires_grad for p in attn_film_module.parameters())
             blk_trainable = any(p.requires_grad for p in blk.parameters())
-            if x.requires_grad or blk_trainable or delta_trainable:
+            if x.requires_grad or blk_trainable or delta_trainable or film_trainable:
                 has_aux = [False]
 
                 def _fn(inp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -786,6 +795,7 @@ class CrowdV17Anchor(nn.Module):
                         return_v=False,
                         use_cache=False,
                         delta_module=delta_module,
+                        attn_film_module=attn_film_module,
                         domain_targets=domain_targets,
                     )
                     if aux is not None:
@@ -807,6 +817,7 @@ class CrowdV17Anchor(nn.Module):
             deltanet_state=deltanet_state,
             use_cache=use_cache,
             delta_module=delta_module,
+            attn_film_module=attn_film_module,
             domain_targets=domain_targets,
         )
 
@@ -820,6 +831,8 @@ class CrowdV17Anchor(nn.Module):
         run_mtp: bool | None = None,
         return_logits: bool = True,
         delta_banks: nn.ModuleDict | dict[str, nn.Module] | None = None,
+        attn_film_banks: nn.ModuleDict | dict[str, nn.Module] | None = None,
+        domain_engram: nn.Module | None = None,
         domain_targets: torch.Tensor | None = None,
     ) -> CrowdV17Output:
         b, t = input_ids.shape
@@ -839,9 +852,10 @@ class CrowdV17Anchor(nn.Module):
         for idx, blk in enumerate(self.entry_blocks):
             kv_in = cache.entry_kv.get(idx) if cache is not None else None
             dm = delta_banks[f"entry_{idx}"] if (delta_banks is not None and f"entry_{idx}" in delta_banks) else None
+            fm = attn_film_banks[f"entry_{idx}"] if (attn_film_banks is not None and f"entry_{idx}" in attn_film_banks) else None
             x, v_out, kv_next, aux = self._run_block(
                 blk, x, cos, sin, pos_offset, -1, v0, (idx == 0 and self.config.use_value_residual),
-                kv_in, None, use_cache, delta_module=dm, domain_targets=domain_targets,
+                kv_in, None, use_cache, delta_module=dm, attn_film_module=fm, domain_targets=domain_targets,
             )
             if aux is not None:
                 aux_losses.append(aux)
@@ -849,12 +863,20 @@ class CrowdV17Anchor(nn.Module):
                 v0 = v_out
             if use_cache and cache is not None:
                 cache.entry_kv[idx] = kv_next
-            if idx == engram_after_idx and self.engram is not None:
+            if idx == engram_after_idx:
                 prev_toks = cache.engram_prev_tokens if cache is not None else None
-                eng_res, next_prev = self.engram(input_ids, x.dtype, prev_tokens=prev_toks)
-                x = x + eng_res
-                if use_cache and cache is not None:
-                    cache.engram_prev_tokens = next_prev
+                if self.engram is not None:
+                    eng_res, next_prev = self.engram(input_ids, x.dtype, prev_tokens=prev_toks)
+                    x = x + eng_res
+                    if use_cache and cache is not None:
+                        cache.engram_prev_tokens = next_prev
+                if domain_engram is not None:
+                    dom_eng, dom_eng_aux = domain_engram(
+                        input_ids, x, prev_tokens=prev_toks, domain_targets=domain_targets
+                    )
+                    x = x + dom_eng
+                    if dom_eng_aux is not None:
+                        aux_losses.append(dom_eng_aux)
 
         loops = int(self.config.num_loops if num_loops is None else num_loops)
         loops = max(1, min(loops, int(self.config.max_loops)))
@@ -869,9 +891,10 @@ class CrowdV17Anchor(nn.Module):
                 kv_in = cache.core_kv.get(key) if (cache is not None and not blk.use_deltanet) else None
                 dn_in = cache.core_deltanet.get(key) if (cache is not None and blk.use_deltanet) else None
                 dm = delta_banks[f"core_{ci}"] if (delta_banks is not None and f"core_{ci}" in delta_banks) else None
+                fm = attn_film_banks[f"core_{ci}"] if (attn_film_banks is not None and f"core_{ci}" in attn_film_banks) else None
                 x, _, next_st, aux = self._run_block(
                     blk, x, cos, sin, pos_offset, lp, v0, False,
-                    kv_in, dn_in, use_cache, delta_module=dm, domain_targets=domain_targets,
+                    kv_in, dn_in, use_cache, delta_module=dm, attn_film_module=fm, domain_targets=domain_targets,
                 )
                 if aux is not None:
                     aux_losses.append(aux)
@@ -884,9 +907,10 @@ class CrowdV17Anchor(nn.Module):
         for idx, blk in enumerate(self.exit_blocks):
             kv_in = cache.exit_kv.get(idx) if cache is not None else None
             dm = delta_banks[f"exit_{idx}"] if (delta_banks is not None and f"exit_{idx}" in delta_banks) else None
+            fm = attn_film_banks[f"exit_{idx}"] if (attn_film_banks is not None and f"exit_{idx}" in attn_film_banks) else None
             x, _, kv_next, aux = self._run_block(
                 blk, x, cos, sin, pos_offset, -1, v0, False,
-                kv_in, None, use_cache, delta_module=dm, domain_targets=domain_targets,
+                kv_in, None, use_cache, delta_module=dm, attn_film_module=fm, domain_targets=domain_targets,
             )
             if aux is not None:
                 aux_losses.append(aux)

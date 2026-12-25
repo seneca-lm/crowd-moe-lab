@@ -455,6 +455,89 @@ def test_11_vectorized_dispatcher_exact_parity():
     print("[PASS 11] Vectorized 3-GEMM & Decode Dispatcher Exact Parity + Zero Inactive Grad OK")
 
 
+def test_12_ortho_stale_geometry():
+    """Verifies OrthoStale strips 100% of conflicting drift undo while preserving 100% of fresh orthogonal info."""
+    from crowd_moe.staleness import StalenessConfig, project_stale_delta
+
+    drift = torch.tensor([10.0, 0.0, 0.0, 0.0])
+    # Stale delta has conflicting component (-4, 0, 0, 0) + fresh orthogonal component (0, 3, 0, 0)
+    delta_conflict = torch.tensor([-4.0, 3.0, 0.0, 0.0])
+    clean, diag = project_stale_delta(delta_conflict, drift, lag=16, cfg=StalenessConfig(method="ortho_stale", half_steps=16.0))
+    assert abs(clean[0].item()) < 1e-6, f"Conflicting parallel component not stripped: {clean}"
+    assert abs(clean[1].item() - 3.0) < 1e-6, f"Fresh orthogonal component altered: {clean}"
+
+    # Positive redundant component (+4, 0, 0, 0) gets damped by 0.5^(16/16)=0.5 -> (+2, 3, 0, 0)
+    delta_pos = torch.tensor([4.0, 3.0, 0.0, 0.0])
+    clean_p, _ = project_stale_delta(delta_pos, drift, lag=16, cfg=StalenessConfig(method="ortho_stale", half_steps=16.0))
+    assert abs(clean_p[0].item() - 2.0) < 1e-6 and abs(clean_p[1].item() - 3.0) < 1e-6, f"Unexpected pos damping: {clean_p}"
+    print("[PASS 12] OrthoStale Geometric Projection (Zero Undo + 100% Fresh Orthogonal Preserved) OK")
+
+
+def test_13_sota_sidecars_identity_and_cache_parity():
+    """Verifies RoutedAttnFiLM + RoutedDomainEngram preserve Step-0 bit-identity and CrowdV17Cache parity!"""
+    torch.manual_seed(505)
+    cfg = CrowdV17Config.tiny_test()
+    anchor = CrowdV17Anchor(cfg).eval()
+    dcfg = DeltaExpertConfig(expert_dim=16, num_local_experts=1, top_k=1, null_threshold=0.0)
+    moe = CrowdV17DeltaMoE(
+        anchor, dcfg, freeze_anchor=True,
+        use_attn_film=True, use_domain_engram=True, domain_engram_buckets=257, domain_engram_dim=16,
+    ).eval()
+
+    x = torch.randint(4, cfg.vocab_size, (2, 18))
+    with torch.no_grad():
+        diff0 = (anchor(x).logits - moe(x).logits).abs().max().item()
+    assert diff0 == 0.0, f"SOTA sidecars broke Step-0 identity! diff={diff0}"
+
+    # Activate all sidecars + verify exact CrowdV17Cache incremental decode parity!
+    with torch.no_grad():
+        for b in moe.delta_banks.values():
+            nn.init.normal_(b.down_proj, std=0.05)
+        for fb in moe.attn_film_banks.values():
+            fb.film_scale.fill_(0.2)
+            fb.film_shift.fill_(0.1)
+        nn.init.normal_(moe.domain_engram.proj.weight, std=0.05)
+
+        full_l = moe(x, use_cache=False).logits
+        pre = moe(x[:, :10], use_cache=True)
+        cache = pre.past_key_values
+        outs = [pre.logits]
+        for t in range(10, 18):
+            step_o = moe(x[:, t : t + 1], past_key_values=cache, use_cache=True)
+            cache = step_o.past_key_values
+            outs.append(step_o.logits)
+        inc_l = torch.cat(outs, dim=1)
+    c_diff = (full_l - inc_l).abs().max().item()
+    assert c_diff < 1e-5, f"SOTA sidecars broke CrowdV17Cache parity! diff={c_diff}"
+    print(f"[PASS 13] SOTA Sidecars (RoutedAttnFiLM + RoutedDomainEngram) Step-0=0.0 & Cache Parity={c_diff:.2e}")
+
+
+def test_14_int8_int4_quantization_roundtrip():
+    """Verifies blockwise INT8 and packed INT4 expert compression round-trip accuracy."""
+    from crowd_moe.compress import compress_expert_package, decompress_expert_package
+
+    torch.manual_seed(606)
+    cfg = CrowdV17Config.tiny_test()
+    anchor = CrowdV17Anchor(cfg)
+    moe = CrowdV17DeltaMoE(anchor, DeltaExpertConfig(expert_dim=32, num_local_experts=1, top_k=1))
+    with torch.no_grad():
+        for b in moe.delta_banks.values():
+            nn.init.normal_(b.down_proj, std=0.05)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        raw_p = Path(tmp) / "exp.safetensors"
+        save_expert_package(moe, raw_p, expert_names=["test"], dtype=torch.bfloat16)
+        _, ref_t = load_expert_package(raw_p)
+        for bits, tol in ((8, 0.015), (4, 0.12)):
+            qp = Path(tmp) / f"exp_int{bits}.safetensors"
+            info = compress_expert_package(raw_p, qp, bits=bits)
+            _, dec_t = decompress_expert_package(qp, dtype=torch.float32)
+            k = next(k for k in ref_t if k.endswith(".gate_proj"))
+            cos = torch.nn.functional.cosine_similarity(ref_t[k].float().reshape(-1), dec_t[k].float().reshape(-1), dim=0).item()
+            assert cos > (1.0 - tol), f"INT{bits} cosine too low: {cos}"
+    print("[PASS 14] Blockwise INT8 & Packed INT4 Expert Compression Round-Trip OK")
+
+
 def main() -> None:
     test_1_meta_1b_and_hybrid_math()
     test_2_step0_bit_identity()
@@ -467,7 +550,10 @@ def main() -> None:
     test_9_phase2_affinity_subset_and_overlapping_diloco_avg()
     test_10_gpu_lock_portable()
     test_11_vectorized_dispatcher_exact_parity()
-    print("\nALL 11 CROWD-MOE-LAB INVARIANT TESTS PASSED!")
+    test_12_ortho_stale_geometry()
+    test_13_sota_sidecars_identity_and_cache_parity()
+    test_14_int8_int4_quantization_roundtrip()
+    print("\nALL 14 CROWD-MOE-LAB INVARIANT TESTS PASSED!")
 
 
 if __name__ == "__main__":

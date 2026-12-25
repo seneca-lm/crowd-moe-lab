@@ -20,6 +20,10 @@ class CrowdV17DeltaMoE(nn.Module):
         delta_config: DeltaExpertConfig | None = None,
         freeze_anchor: bool = True,
         global_expert_ids: list[int] | None = None,
+        use_attn_film: bool = False,
+        use_domain_engram: bool = False,
+        domain_engram_buckets: int = 65537,
+        domain_engram_dim: int = 256,
     ):
         super().__init__()
         self.anchor = anchor
@@ -30,8 +34,25 @@ class CrowdV17DeltaMoE(nn.Module):
             self.freeze_anchor()
 
         self.delta_banks = nn.ModuleDict()
+        self.attn_film_banks: nn.ModuleDict | None = nn.ModuleDict() if use_attn_film else None
+        self.domain_engram: nn.Module | None = None
+        if use_domain_engram:
+            from .innovations import RoutedDomainEngram
+
+            self.domain_engram = RoutedDomainEngram(
+                hidden_size=self.anchor.config.hidden_size,
+                buckets=domain_engram_buckets,
+                engram_dim=domain_engram_dim,
+                temperature=self.delta_config.temperature,
+                null_threshold=self.delta_config.null_threshold,
+                eps=self.anchor.config.rms_norm_eps,
+            )
+
         cfg = self.anchor.config
         zones = set(self.delta_config.target_zones)
+
+        if use_attn_film:
+            from .innovations import RoutedAttnFiLM
 
         if "entry" in zones:
             for i in range(cfg.num_entry_layers):
@@ -39,18 +60,33 @@ class CrowdV17DeltaMoE(nn.Module):
                     cfg.hidden_size, self.delta_config, is_core=False, max_loops=cfg.max_loops,
                     global_expert_ids=global_expert_ids,
                 )
+                if self.attn_film_banks is not None:
+                    self.attn_film_banks[f"entry_{i}"] = RoutedAttnFiLM(
+                        cfg.hidden_size, max_loops=cfg.max_loops, is_core=False,
+                        temperature=self.delta_config.temperature, null_threshold=self.delta_config.null_threshold,
+                    )
         if "core" in zones:
             for i in range(cfg.num_core_layers):
                 self.delta_banks[f"core_{i}"] = DeltaExpertBank(
                     cfg.hidden_size, self.delta_config, is_core=True, max_loops=cfg.max_loops,
                     global_expert_ids=global_expert_ids,
                 )
+                if self.attn_film_banks is not None:
+                    self.attn_film_banks[f"core_{i}"] = RoutedAttnFiLM(
+                        cfg.hidden_size, max_loops=cfg.max_loops, is_core=True,
+                        temperature=self.delta_config.temperature, null_threshold=self.delta_config.null_threshold,
+                    )
         if "exit" in zones:
             for i in range(cfg.num_exit_layers):
                 self.delta_banks[f"exit_{i}"] = DeltaExpertBank(
                     cfg.hidden_size, self.delta_config, is_core=False, max_loops=cfg.max_loops,
                     global_expert_ids=global_expert_ids,
                 )
+                if self.attn_film_banks is not None:
+                    self.attn_film_banks[f"exit_{i}"] = RoutedAttnFiLM(
+                        cfg.hidden_size, max_loops=cfg.max_loops, is_core=False,
+                        temperature=self.delta_config.temperature, null_threshold=self.delta_config.null_threshold,
+                    )
 
     def freeze_anchor(self) -> None:
         self.anchor.eval()
@@ -114,6 +150,8 @@ class CrowdV17DeltaMoE(nn.Module):
             run_mtp=False,  # Train Delta Experts strictly on pure autoregressive CE + router loss
             return_logits=return_logits,
             delta_banks=None if disable_experts else self.delta_banks,
+            attn_film_banks=None if disable_experts else self.attn_film_banks,
+            domain_engram=None if disable_experts else self.domain_engram,
             domain_targets=domain_targets,
         )
         if out.loss is not None and out.router_aux_loss is not None and router_loss_weight > 0.0 and self.training:
@@ -199,6 +237,25 @@ class CrowdV17DeltaMoE(nn.Module):
             for p in (bank.router.keys, bank.router.bias):
                 if p.requires_grad:
                     router_params.append(p)
+
+        if self.attn_film_banks is not None:
+            for fb in self.attn_film_banks.values():
+                for p in (fb.film_scale, fb.film_shift):
+                    if p.requires_grad:
+                        gate_params.append(p)
+                for p in (fb.router_key, fb.router_bias):
+                    if p.requires_grad:
+                        router_params.append(p)
+
+        if self.domain_engram is not None:
+            # Always keep weight_decay=0.0 on sparse Engram table & projection/norm/gate!
+            for n, p in self.domain_engram.named_parameters():
+                if not p.requires_grad:
+                    continue
+                if "router" in n:
+                    router_params.append(p)
+                else:
+                    gate_params.append(p)
 
         groups: list[dict[str, Any]] = []
         if mlp_params:
