@@ -1,0 +1,38 @@
+{
+  "name": "phase1_v17_1b",
+  "description": "Option A Single-Expert Plug-and-Play config on the full 1.01B Crowd-v1.7 Anchor (~33M / 66 MB BF16 per expert).",
+  "anchor": {
+    "preset": "v17_1b",
+    "hidden_size": 1536,
+    "intermediate_size": 4352,
+    "num_entry_layers": 6,
+    "num_core_layers": 8,
+    "num_exit_layers": 6,
+    "num_loops": 2,
+    "engram_buckets": 683593,
+    "engram_dim": 512,
+    "engram_cpu_offload": true
+  },
+  "delta_expert": {
+    "expert_dim": 512,
+    "num_local_experts": 1,
+    "top_k": 2,
+    "target_zones": ["core", "exit"],
+    "routing_mode": "cosine_sigmoid",
+    "temperature": 10.0,
+    "null_threshold": 0.5,
+    "per_loop_alpha": true,
+    "anchor_dropout_p": 0.30,
+    "anchor_dropout_mode": "layer"
+  },
+  "training": {
+    "domain_ratio": 0.80,
+    "router_loss_weight": 0.25,
+    "seq_len": 4096,
+    "batch_size": 1,
+    "grad_ckpt": true,
+    "lr": 3e-4,
+    "gate_lr": 1e-3,
+    "router_lr": 1e-3
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "name": "phase1_mini_85m",
+  "description": "Fast Phase-1 Option A ablation preset on 85M/105M Crowd-v1.7 Mini Anchor (65k BPE shard compatible).",
+  "anchor": {
+    "preset": "mini_85m",
+    "hidden_size": 512,
+    "intermediate_size": 1408,
+    "num_entry_layers": 4,
+    "num_core_layers": 4,
+    "num_exit_layers": 4,
+    "num_loops": 2,
+    "engram_buckets": 131071,
+    "engram_dim": 256
+  },
+  "delta_expert": {
+    "expert_dim": 128,
+    "num_local_experts": 1,
+    "top_k": 2,
+    "target_zones": ["core", "exit"],
+    "routing_mode": "cosine_sigmoid",
+    "temperature": 10.0,
+    "null_threshold": 0.5,
+    "per_loop_alpha": true,
+    "anchor_dropout_p": 0.30,
+    "anchor_dropout_mode": "layer"
+  },
+  "training": {
+    "domain_ratio": 0.80,
+    "router_loss_weight": 0.25,
+    "seq_len": 1024,
+    "batch_size": 8,
+    "lr": 5e-4,
+    "gate_lr": 2e-3,
+    "router_lr": 2e-3
+  }
+}

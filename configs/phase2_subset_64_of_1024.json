@@ -1,0 +1,32 @@
+{
+  "name": "phase2_subset_64_of_1024",
+  "description": "Hybrid: Frozen Crowd-v1.7 Anchor (1.01B) + 1024 fine-grained d=64 experts (5.26B total), clients download 64 by data affinity (~528 MB).",
+  "anchor": {
+    "preset": "v17_1b",
+    "engram_cpu_offload": true
+  },
+  "delta_expert": {
+    "expert_dim": 64,
+    "global_experts_total": 1024,
+    "num_local_experts": 64,
+    "top_k": 16,
+    "cluster_overlap_ratio": 0.25,
+    "target_zones": ["core", "exit"],
+    "routing_mode": "cosine_sigmoid",
+    "temperature": 10.0,
+    "null_threshold": 0.45,
+    "per_loop_alpha": true,
+    "anchor_dropout_p": 0.15,
+    "balance_gamma": 0.001,
+    "repulsion_margin": 0.35,
+    "repulsion_weight": 0.05
+  },
+  "training": {
+    "seq_len": 2048,
+    "batch_size": 1,
+    "grad_ckpt": true,
+    "lr": 3e-4,
+    "gate_lr": 1e-3,
+    "router_lr": 1e-3
+  }
+}

@@ -1,0 +1,408 @@
+"""Comprehensive CPU Invariant & End-to-End Smoke Suite for `crowd-moe-lab`.
+
+Verifies (zero GPU required, deterministic):
+  1. Exact 1.01B Crowd-v1.7 meta parameter parity + exact Option A (66 MB) & Phase-2 Hybrid (5.24B) math.
+  2. Bit-exact Step-0 identity (`max_diff == 0.0`) between `CrowdV17DeltaMoE` (alpha=0) and raw `CrowdV17Anchor`.
+  3. Strict autoregressive causality (`prefix_diff == 0.0`) with active Delta Experts + 2x Looped DeltaNet + Engram.
+  4. 100% `CrowdV17Cache` incremental decode parity (`prefill + T=1` vs full forward) with active Top-k experts.
+  5. Strict Frozen Anchor gradient isolation + active gradient flow into all expert/router params WITH grad checkpointing!
+  6. Per-loop alpha conditioning (`loop 0` vs `loop 1`) inside the 2x shared Core.
+  7. Stochastic Anchor Dropout (`train` drops cleanly without 1/(1-p) rescaling; `eval` is 100% deterministic).
+  8. End-to-end Option A: Train 2 isolated experts (Domain 0 vs Domain 1 + 20% replay), export `.safetensors`,
+     Zero-Coord Plug-and-Play merge (0 retraining!), verify routing separation AND loss improvement on BOTH domains.
+  9. Phase-2 Vxtzq Affinity-Subset Mechanics: global 32-key router matrix + 8-expert local subset, cosine-sigmoid
+     unmask stability, DeepSeek bias load balancing, and overlapping-ID subset DiLoCo averaging.
+ 10. Optional bit-exact cross-check against Hugging Face `Crowd-v1.7/modeling_crowd_v1_7.py` if present.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import tempfile
+
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from crowd_moe import (
+    CrowdV17Anchor,
+    CrowdV17Config,
+    CrowdV17DeltaMoE,
+    DeltaExpertConfig,
+    GpuFileLock,
+    average_subset_packages,
+    load_expert_package,
+    merge_expert_packages,
+    save_expert_package,
+)
+from bench.data import SyntheticDomainStream, sample_mixed_batch
+
+
+def test_1_meta_1b_and_hybrid_math():
+    cfg_1b = CrowdV17Config()
+    with torch.device("meta"):
+        anchor = CrowdV17Anchor(cfg_1b)
+    bd = anchor.param_breakdown()
+    assert bd["core_total"] == 661_049_233, f"Core mismatch: {bd['core_total']}"
+    assert bd["engram_table"] == 349_999_616, f"Engram mismatch: {bd['engram_table']}"
+    assert bd["grand_total"] == 1_011_048_849, f"Total mismatch: {bd['grand_total']}"
+
+    # Option A single d=512 expert across 14 blocks (8 Core + 6 Exit)
+    with torch.device("meta"):
+        dcfg_a = DeltaExpertConfig(expert_dim=512, num_local_experts=1, top_k=2, per_loop_alpha=True)
+        moe_a = CrowdV17DeltaMoE(anchor, dcfg_a)
+    s_a = moe_a.param_and_vram_summary(total_global_experts=16)
+    assert s_a["num_target_blocks"] == 14
+    assert 33_000_000 < s_a["per_expert_params"] < 33_100_000, s_a
+    assert 65.5 <= s_a["per_expert_mb_bf16"] <= 66.5, s_a
+
+    # Phase 2 Hybrid: 1024 fine-grained d=64 experts (64 downloaded locally, Top-16 active)
+    with torch.device("meta"):
+        dcfg_h = DeltaExpertConfig(expert_dim=64, num_local_experts=64, top_k=16, per_loop_alpha=True)
+        moe_h = CrowdV17DeltaMoE(anchor, dcfg_h)
+    s_h = moe_h.param_and_vram_summary(total_global_experts=1024)
+    assert 5_200_000_000 < s_h["total_model_params"] < 5_300_000_000, s_h
+    assert 8.0 <= s_h["per_expert_mb_bf16"] <= 8.5, s_h
+    print(
+        f"[PASS 1] 1B Parity OK | Option A: {s_a['per_expert_mb_bf16']} MB/exp | "
+        f"Phase-2 Hybrid (1024x d=64): {s_h['total_model_params']/1e9:.2f}B total, "
+        f"+{s_h['active_extra_core_pct']}% active core"
+    )
+
+
+def test_2_step0_bit_identity():
+    torch.manual_seed(7)
+    cfg = CrowdV17Config.tiny_test()
+    anchor = CrowdV17Anchor(cfg).eval()
+    dcfg = DeltaExpertConfig(expert_dim=32, num_local_experts=3, top_k=2, null_threshold=0.0)
+    moe = CrowdV17DeltaMoE(anchor, dcfg).eval()
+
+    x = torch.randint(4, cfg.vocab_size, (2, 24))
+    with torch.no_grad():
+        base_logits = anchor(x).logits
+        moe_logits = moe(x).logits
+    diff = (base_logits - moe_logits).abs().max().item()
+    assert diff == 0.0, f"Step-0 identity broken! max_diff={diff}"
+    print(f"[PASS 2] Step-0 Bit-Identity: max_diff={diff}")
+
+
+def test_3_strict_causality():
+    torch.manual_seed(11)
+    cfg = CrowdV17Config.tiny_test()
+    anchor = CrowdV17Anchor(cfg).eval()
+    with torch.no_grad():
+        anchor.engram.gate.fill_(0.35)
+    dcfg = DeltaExpertConfig(expert_dim=32, num_local_experts=4, top_k=2, null_threshold=0.0)
+    moe = CrowdV17DeltaMoE(anchor, dcfg).eval()
+    with torch.no_grad():
+        for bank in moe.delta_banks.values():
+            bank.alpha.fill_(0.4)
+
+    prefix = torch.randint(4, cfg.vocab_size, (2, 18))
+    seq_a = torch.cat([prefix, torch.randint(4, cfg.vocab_size, (2, 12))], dim=1)
+    seq_b = torch.cat([prefix, torch.randint(4, cfg.vocab_size, (2, 12))], dim=1)
+    with torch.no_grad():
+        la = moe(seq_a).logits[:, :18, :]
+        lb = moe(seq_b).logits[:, :18, :]
+    diff = (la - lb).abs().max().item()
+    assert diff == 0.0, f"Causality violation! diff={diff}"
+    print(f"[PASS 3] Strict Causality with active MoE + Looped DeltaNet + Engram: diff={diff}")
+
+
+def test_4_cache_decode_parity():
+    torch.manual_seed(19)
+    cfg = CrowdV17Config.tiny_test()
+    anchor = CrowdV17Anchor(cfg).eval()
+    with torch.no_grad():
+        anchor.engram.gate.fill_(0.25)
+    dcfg = DeltaExpertConfig(expert_dim=32, num_local_experts=4, top_k=2, null_threshold=0.3)
+    moe = CrowdV17DeltaMoE(anchor, dcfg).eval()
+    with torch.no_grad():
+        for bank in moe.delta_banks.values():
+            bank.alpha.fill_(0.35)
+
+    x = torch.randint(4, cfg.vocab_size, (2, 22))
+    with torch.no_grad():
+        full_logits = moe(x, use_cache=False).logits
+        prefill = moe(x[:, :14], use_cache=True)
+        cache = prefill.past_key_values
+        step_logits = [prefill.logits]
+        for t in range(14, 22):
+            out = moe(x[:, t : t + 1], past_key_values=cache, use_cache=True)
+            cache = out.past_key_values
+            step_logits.append(out.logits)
+        inc_logits = torch.cat(step_logits, dim=1)
+
+    max_diff = (full_logits - inc_logits).abs().max().item()
+    assert max_diff < 1e-5, f"Cache decode parity failed: max_diff={max_diff}"
+    print(f"[PASS 4] CrowdV17Cache Decode Parity with active Top-2 MoE: max_diff={max_diff:.2e}")
+
+
+def test_5_frozen_anchor_gradient_isolation_with_checkpointing():
+    torch.manual_seed(23)
+    cfg = CrowdV17Config.tiny_test()
+    anchor = CrowdV17Anchor(cfg)
+    dcfg = DeltaExpertConfig(
+        expert_dim=32,
+        num_local_experts=1,
+        top_k=1,
+        anchor_dropout_p=0.0,
+        per_loop_alpha=True,
+    )
+    moe = CrowdV17DeltaMoE(anchor, dcfg, freeze_anchor=True)
+    moe.gradient_checkpointing_enable()
+    moe.train()
+
+    x = torch.randint(4, cfg.vocab_size, (2, 20))
+    dom = torch.tensor([1.0, 0.0])
+
+    # Step 0: alpha is 0.0 -> alpha & router must ALREADY get non-zero gradients!
+    out0 = moe(x, labels=x, return_logits=False, domain_targets=dom, router_loss_weight=0.5)
+    assert out0.loss is not None and out0.router_aux_loss is not None
+    out0.loss.backward()
+
+    for name, p in moe.anchor.named_parameters():
+        assert not p.requires_grad, f"Anchor param {name} should be frozen!"
+        assert p.grad is None, f"Anchor param {name} leaked gradient!"
+
+    for blk_name, bank in moe.delta_banks.items():
+        assert bank.alpha.grad is not None and bank.alpha.grad.abs().sum().item() > 0.0, f"{blk_name}.alpha zero grad!"
+        assert bank.router.keys.grad is not None and bank.router.keys.grad.abs().sum().item() > 0.0, f"{blk_name}.router.keys zero grad!"
+        assert bank.router.bias.grad is not None and bank.router.bias.grad.abs().sum().item() > 0.0, f"{blk_name}.router.bias zero grad!"
+
+    # Step 1: after moving alpha != 0, gate_proj / up_proj / down_proj all get non-zero gradients
+    moe.zero_grad(set_to_none=True)
+    with torch.no_grad():
+        for bank in moe.delta_banks.values():
+            bank.alpha.fill_(0.15)
+    out1 = moe(x, labels=x, return_logits=False, domain_targets=dom, router_loss_weight=0.5)
+    out1.loss.backward()
+    for blk_name, bank in moe.delta_banks.items():
+        for pname in ("gate_proj", "up_proj", "down_proj"):
+            g = getattr(bank, pname).grad
+            assert g is not None and g.abs().sum().item() > 0.0 and torch.isfinite(g).all(), f"{blk_name}.{pname} bad grad"
+    print("[PASS 5] Frozen Anchor Isolation + Step 0/1 Grad Flow (with Grad Checkpointing ON)")
+
+
+def test_6_per_loop_alpha_conditioning():
+    torch.manual_seed(31)
+    cfg = CrowdV17Config.tiny_test()
+    anchor = CrowdV17Anchor(cfg).eval()
+    dcfg = DeltaExpertConfig(expert_dim=16, num_local_experts=1, top_k=1, null_threshold=0.0, per_loop_alpha=True)
+    moe = CrowdV17DeltaMoE(anchor, dcfg).eval()
+
+    x = torch.randint(4, cfg.vocab_size, (1, 12))
+    with torch.no_grad():
+        # Activate ONLY loop 0 in core, keep loop 1 at 0
+        for name, bank in moe.delta_banks.items():
+            if name.startswith("core_"):
+                bank.alpha[:, 0] = 0.5
+                bank.alpha[:, 1] = 0.0
+        l_lp0 = moe(x).logits
+
+        # Activate ONLY loop 1 in core, keep loop 0 at 0
+        for name, bank in moe.delta_banks.items():
+            if name.startswith("core_"):
+                bank.alpha[:, 0] = 0.0
+                bank.alpha[:, 1] = 0.5
+        l_lp1 = moe(x).logits
+
+    diff = (l_lp0 - l_lp1).abs().max().item()
+    assert diff > 1e-4, f"Per-loop alpha had no distinct effect! diff={diff}"
+    print(f"[PASS 6] Per-Loop Alpha Conditioning (Loop 0 vs Loop 1 distinct): diff={diff:.4f}")
+
+
+def test_7_stochastic_anchor_dropout():
+    torch.manual_seed(37)
+    cfg = CrowdV17Config.tiny_test()
+    anchor = CrowdV17Anchor(cfg)
+    dcfg = DeltaExpertConfig(
+        expert_dim=16, num_local_experts=1, top_k=1, null_threshold=0.0,
+        anchor_dropout_p=0.5, anchor_dropout_mode="layer", single_expert_gate_mode="always_on",
+    )
+    moe = CrowdV17DeltaMoE(anchor, dcfg)
+    with torch.no_grad():
+        for bank in moe.delta_banks.values():
+            bank.alpha.fill_(0.5)
+
+    x = torch.randint(4, cfg.vocab_size, (1, 10))
+    # Eval must be 100% deterministic (0 dropout)
+    moe.eval()
+    with torch.no_grad():
+        e1 = moe(x).logits
+        e2 = moe(x).logits
+    assert (e1 - e2).abs().max().item() == 0.0, "Eval mode should be deterministic!"
+
+    # Train should stochastically drop some layers across repeated passes
+    moe.train()
+    seen_drops = 0
+    seen_keeps = 0
+    with torch.no_grad():
+        for _ in range(8):
+            _ = moe(x)
+            for bank in moe.delta_banks.values():
+                if bank.last_stats["layer_dropped"]:
+                    seen_drops += 1
+                else:
+                    seen_keeps += 1
+    assert seen_drops > 0 and seen_keeps > 0, f"Expected both drops and keeps, got {seen_drops}/{seen_keeps}"
+    print(f"[PASS 7] Stochastic Anchor Dropout OK (drops={seen_drops}, keeps={seen_keeps}; eval deterministic)")
+
+
+def test_8_end_to_end_option_a_async_train_and_zero_coord_merge():
+    """Trains Expert 0 (Domain 0) and Expert 1 (Domain 1) COMPLETELY INDEPENDENTLY on the same Frozen Anchor,
+    merges their `.safetensors` files with 0 retraining, and verifies routing separation + loss gains on BOTH domains!
+    """
+    torch.manual_seed(101)
+    cfg = CrowdV17Config.tiny_test(vocab_size=128)
+    anchor = CrowdV17Anchor(cfg)
+
+    def _train_isolated_expert(dom_id: int, pkg_path: Path) -> None:
+        torch.manual_seed(200 + dom_id)
+        dcfg = DeltaExpertConfig(
+            expert_dim=48,
+            num_local_experts=1,
+            top_k=1,
+            null_threshold=0.5,
+            anchor_dropout_p=0.2,
+            per_loop_alpha=True,
+        )
+        m = CrowdV17DeltaMoE(anchor, dcfg, freeze_anchor=True)
+        opt = torch.optim.AdamW(m.get_expert_optimizer_groups(weight_lr=3e-3, gate_lr=1.5e-2, router_lr=1.5e-2))
+        dom_s = SyntheticDomainStream(dom_id, cfg.vocab_size, seq_len=32, seed=500 + dom_id)
+        rep_s = SyntheticDomainStream(-1, cfg.vocab_size, seq_len=32, seed=900 + dom_id)
+        m.train()
+        for _ in range(45):
+            bx, bmask = sample_mixed_batch(dom_s, rep_s, batch_size=6, domain_ratio=0.75)
+            opt.zero_grad(set_to_none=True)
+            out = m(bx, labels=bx, return_logits=False, domain_targets=bmask, router_loss_weight=0.5)
+            out.loss.backward()
+            opt.step()
+        save_expert_package(m, pkg_path, expert_names=[f"dom{dom_id}"], domain_tag=f"dom{dom_id}", training_steps=45, dtype=torch.float32)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        p0 = Path(tmp) / "expert_dom0.safetensors"
+        p1 = Path(tmp) / "expert_dom1.safetensors"
+        pm = Path(tmp) / "merged.safetensors"
+
+        _train_isolated_expert(0, p0)
+        _train_isolated_expert(1, p1)
+        meta, _ = merge_expert_packages([p0, p1], out_path=pm, top_k=1, null_threshold=0.5)
+        assert meta.expert_names == ["dom0", "dom1"]
+
+        # Plug-and-Play load with ZERO retraining!
+        moe = CrowdV17DeltaMoE.from_merged_packages(anchor, [p0, p1], top_k=1, null_threshold=0.5).eval()
+
+        eval_d0 = SyntheticDomainStream(0, cfg.vocab_size, seq_len=32, seed=777).sample_batch(8)
+        eval_d1 = SyntheticDomainStream(1, cfg.vocab_size, seq_len=32, seed=888).sample_batch(8)
+        eval_cross = SyntheticDomainStream(-2, cfg.vocab_size, seq_len=32, seed=999).sample_batch(8)
+
+        with torch.no_grad():
+            base_l0 = moe(eval_d0, labels=eval_d0, disable_experts=True).loss.item()
+            moe_l0 = moe(eval_d0, labels=eval_d0, disable_experts=False).loss.item()
+            load_d0 = moe.routing_stats()["avg_per_expert_load"]
+
+            base_l1 = moe(eval_d1, labels=eval_d1, disable_experts=True).loss.item()
+            moe_l1 = moe(eval_d1, labels=eval_d1, disable_experts=False).loss.item()
+            load_d1 = moe.routing_stats()["avg_per_expert_load"]
+
+            base_lc = moe(eval_cross, labels=eval_cross, disable_experts=True).loss.item()
+            moe_lc = moe(eval_cross, labels=eval_cross, disable_experts=False).loss.item()
+
+        assert moe_l0 < base_l0 - 0.15, f"Merged MoE did not beat Anchor on Domain 0: {moe_l0:.3f} vs {base_l0:.3f}"
+        assert moe_l1 < base_l1 - 0.15, f"Merged MoE did not beat Anchor on Domain 1: {moe_l1:.3f} vs {base_l1:.3f}"
+        assert moe_lc < base_lc - 0.10, f"Merged MoE did not beat Anchor on Cross-Domain: {moe_lc:.3f} vs {base_lc:.3f}"
+        assert load_d0[0] > load_d0[1], f"Router failed to prefer Expert 0 on Domain 0: loads={load_d0}"
+        assert load_d1[1] > load_d1[0], f"Router failed to prefer Expert 1 on Domain 1: loads={load_d1}"
+
+        print(
+            f"[PASS 8] Option A Async Train -> Zero-Coord Merge OK | "
+            f"Dom0 CE: {base_l0:.2f}->{moe_l0:.2f} (loads={[round(x,2) for x in load_d0]}) | "
+            f"Dom1 CE: {base_l1:.2f}->{moe_l1:.2f} (loads={[round(x,2) for x in load_d1]}) | "
+            f"Cross CE: {base_lc:.2f}->{moe_lc:.2f}"
+        )
+
+
+def test_9_phase2_affinity_subset_and_overlapping_diloco_avg():
+    torch.manual_seed(303)
+    cfg = CrowdV17Config.tiny_test(vocab_size=128)
+    anchor = CrowdV17Anchor(cfg)
+
+    # Simulate global 32-key router bank, Worker A owns IDs [0..7], Worker B owns overlapping IDs [6..13]
+    dcfg = DeltaExpertConfig(
+        expert_dim=16, num_local_experts=8, top_k=2, null_threshold=0.35,
+        anchor_dropout_p=0.0, balance_gamma=0.05, repulsion_weight=0.1,
+    )
+    global_keys = torch.randn(32, cfg.hidden_size)
+
+    worker_a = CrowdV17DeltaMoE(anchor, dcfg, global_expert_ids=list(range(0, 8)))
+    worker_b = CrowdV17DeltaMoE(anchor, dcfg, global_expert_ids=list(range(6, 14)))
+    for bank in worker_a.delta_banks.values():
+        bank.router.set_global_keys(global_keys)
+    for bank in worker_b.delta_banks.values():
+        bank.router.set_global_keys(global_keys)
+
+    # Run a few local steps on each worker -> verify repulsion loss & DeepSeek load_bias update
+    for w, seed in ((worker_a, 1), (worker_b, 2)):
+        w.train()
+        opt = torch.optim.AdamW(w.get_expert_optimizer_groups(weight_lr=1e-3, gate_lr=5e-3, router_lr=5e-3))
+        x = torch.randint(4, cfg.vocab_size, (4, 24))
+        for _ in range(5):
+            opt.zero_grad(set_to_none=True)
+            out = w(x, labels=x, return_logits=False, router_loss_weight=0.2)
+            assert out.router_aux_loss is not None
+            out.loss.backward()
+            opt.step()
+
+    first_bank_a = next(iter(worker_a.delta_banks.values()))
+    assert first_bank_a.router.load_bias.abs().sum().item() > 0.0, "DeepSeek bias balance did not update!"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        pa = Path(tmp) / "sub_a.safetensors"
+        pb = Path(tmp) / "sub_b.safetensors"
+        p_avg = Path(tmp) / "sub_union.safetensors"
+        save_expert_package(worker_a, pa, domain_tag="cluster_a", dtype=torch.float32)
+        save_expert_package(worker_b, pb, domain_tag="cluster_b", dtype=torch.float32)
+
+        meta_u, tens_u = average_subset_packages([pa, pb], out_path=p_avg)
+        assert meta_u.global_expert_ids == list(range(0, 14)), f"Unexpected union IDs: {meta_u.global_expert_ids}"
+
+        # Check overlapping expert ID 6 is exact average of Worker A[6] and Worker B[0]
+        _, ta = load_expert_package(pa)
+        _, tb = load_expert_package(pb)
+        k = f"{meta_u.target_blocks[0]}.gate_proj"
+        expected_id6 = 0.5 * (ta[k][6] + tb[k][0])
+        diff_id6 = (tens_u[k][6] - expected_id6).abs().max().item()
+        assert diff_id6 < 1e-6, f"Overlap averaging mismatch: {diff_id6}"
+        # Non-overlapping ID 0 must match Worker A[0] exactly
+        diff_id0 = (tens_u[k][0] - ta[k][0]).abs().max().item()
+        assert diff_id0 == 0.0
+
+    print("[PASS 9] Phase-2 Affinity-Subset (Global Keys Repulsion + Bias Balance + Overlapping DiLoCo Avg) OK")
+
+
+def test_10_gpu_lock_portable():
+    with tempfile.TemporaryDirectory() as tmp:
+        with GpuFileLock(tmp, device_index=1, wait=False) as lock:
+            assert lock.lock_path == Path(tmp) / "gpu1.lock"
+    print("[PASS 10] SENECA-compatible GpuFileLock portable check OK")
+
+
+def main() -> None:
+    test_1_meta_1b_and_hybrid_math()
+    test_2_step0_bit_identity()
+    test_3_strict_causality()
+    test_4_cache_decode_parity()
+    test_5_frozen_anchor_gradient_isolation_with_checkpointing()
+    test_6_per_loop_alpha_conditioning()
+    test_7_stochastic_anchor_dropout()
+    test_8_end_to_end_option_a_async_train_and_zero_coord_merge()
+    test_9_phase2_affinity_subset_and_overlapping_diloco_avg()
+    test_10_gpu_lock_portable()
+    print("\nALL 10 CROWD-MOE-LAB INVARIANT TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    main()

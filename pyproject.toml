@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crowd-moe-lab"
+version = "0.1.0"
+description = "Asynchronous Plug-and-Play & Affinity-Subset MoE research lab on top of Crowd-v1.7 (Looped 3:1 Gated DeltaNet + Active Engram)"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2",
+    "safetensors>=0.4",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+hf = ["transformers>=4.46"]
+
+[tool.setuptools.packages.find]
+include = ["crowd_moe*", "bench*"]
