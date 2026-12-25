@@ -545,6 +545,37 @@ def test_14_int8_int4_quantization_roundtrip():
     print("[PASS 14] Blockwise INT8 & Packed INT4 Expert Compression Round-Trip OK")
 
 
+def test_15_budget_capped_topk():
+    """Verifies max_gate_sum leaves tokens under budget untouched and softly caps tokens above budget."""
+    from crowd_moe.router import CosineSigmoidRouter
+
+    torch.manual_seed(707)
+    r_raw = CosineSigmoidRouter(hidden_size=32, num_local_experts=8, top_k=4, null_threshold=0.5, max_gate_sum=None).eval()
+    r_cap = CosineSigmoidRouter(hidden_size=32, num_local_experts=8, top_k=4, null_threshold=0.5, max_gate_sum=1.5).eval()
+    with torch.no_grad():
+        r_cap.load_state_dict(r_raw.state_dict())
+        # Force high positive bias so all 4 top-k experts fire (~0.9 each -> sum ~3.6 > 1.5)
+        r_raw.bias.fill_(2.5)
+        r_cap.bias.fill_(2.5)
+    h = torch.randn(12, 32)
+    out_raw = r_raw(h)
+    out_cap = r_cap(h)
+    assert out_raw.topk_weights.sum(dim=-1).min().item() > 2.5
+    max_capped = out_cap.topk_weights.sum(dim=-1).max().item()
+    assert abs(max_capped - 1.5) < 1e-5, f"Budget cap did not hold: {max_capped}"
+
+    # Verify tokens below budget (only 1 expert barely above 0.5) are completely untouched!
+    with torch.no_grad():
+        r_raw.bias.fill_(-6.0)
+        r_cap.bias.fill_(-6.0)
+        r_raw.bias[0] = 0.5
+        r_cap.bias[0] = 0.5
+    o_raw_low = r_raw(h)
+    o_cap_low = r_cap(h)
+    assert (o_raw_low.topk_weights - o_cap_low.topk_weights).abs().max().item() == 0.0
+    print("[PASS 15] Budget-Capped Top-k Gating (max_gate_sum) OK")
+
+
 def main() -> None:
     test_1_meta_1b_and_hybrid_math()
     test_2_step0_bit_identity()
@@ -560,7 +591,8 @@ def main() -> None:
     test_12_ortho_stale_geometry()
     test_13_sota_sidecars_identity_and_cache_parity()
     test_14_int8_int4_quantization_roundtrip()
-    print("\nALL 14 CROWD-MOE-LAB INVARIANT TESTS PASSED!")
+    test_15_budget_capped_topk()
+    print("\nALL 15 CROWD-MOE-LAB INVARIANT TESTS PASSED!")
 
 
 if __name__ == "__main__":

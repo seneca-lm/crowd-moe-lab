@@ -197,37 +197,63 @@ def main() -> None:
                 torch.cuda.empty_cache()
 
         # Plug ALL 5 experts together with ZERO retraining!
-        for k in (1, 2):
-            merged = CrowdV17DeltaMoE.from_merged_packages(anchor, pkgs, top_k=k, null_threshold=0.5)
+        eval_configs = [
+            ("zero_coord_top1", 1, None),
+            ("zero_coord_top2", 2, None),
+            ("zero_coord_top2_capped", 2, 1.0),
+        ]
+        for label, k, cap in eval_configs:
+            merged = CrowdV17DeltaMoE.from_merged_packages(
+                anchor, pkgs, top_k=k, null_threshold=0.5, max_gate_sum=cap
+            )
             ev = evaluate_all(merged, eval_sets, device, dtype)
-            results[f"zero_coord_top{k}"] = ev
-            print(f"\n=== 5-Expert Zero-Coord Top-{k} (0 Retraining!) ===", flush=True)
+            results[label] = ev
+            print(f"\n=== 5-Expert {label} (0 Retraining!) ===", flush=True)
             for dn, v in ev.items():
                 print(f"  {dn:12s}: PPL {base_ev[dn]['ppl']:6.2f} -> {v['ppl']:6.2f} | null={v['null_pct']:4.1f}% | loads={v['loads']}", flush=True)
             del merged
             if device.type == "cuda":
                 torch.cuda.empty_cache()
 
-        # Router-Only Calibration (+100 steps)
-        moe_cal = CrowdV17DeltaMoE.from_merged_packages(anchor, pkgs, top_k=2, null_threshold=0.5, anchor_dropout_p=0.0)
-        moe_cal.set_router_only_mode(True)
-        moe_cal.gradient_checkpointing_enable()
-        opt_c = torch.optim.AdamW(moe_cal.get_expert_optimizer_groups(router_lr=2e-3))
-        moe_cal.train()
-        stream_list = [dom_streams[d] for d in domains]
-        for step in range(1, args.calib_steps + 1):
-            x, _ = sample_mixed_batch(stream_list[(step - 1) % len(stream_list)], gen_train, args.micro_batch, domain_ratio=0.75)
-            x = x.to(device)
-            opt_c.zero_grad(set_to_none=True)
-            with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp):
-                out = moe_cal(x, labels=x, return_logits=False, router_loss_weight=0.0)
-            out.loss.backward()
-            opt_c.step()
-        ev_cal = evaluate_all(moe_cal, eval_sets, device, dtype)
-        results["router_calibrated_top2"] = ev_cal
-        print(f"\n=== 5-Expert Router-Calibrated Top-2 (+{args.calib_steps} steps) ===", flush=True)
-        for dn, v in ev_cal.items():
-            print(f"  {dn:12s}: PPL {base_ev[dn]['ppl']:6.2f} -> {v['ppl']:6.2f} | null={v['null_pct']:4.1f}% | loads={v['loads']}", flush=True)
+        # Router-Only Calibration A: Unregularized LM-only (+100 steps)
+        for cal_name, use_contrastive in (
+            ("router_calibrated_top2_unreg", False),
+            ("router_calibrated_top2_contrastive", True),
+        ):
+            moe_cal = CrowdV17DeltaMoE.from_merged_packages(
+                anchor, pkgs, top_k=2, null_threshold=0.5, anchor_dropout_p=0.0,
+                max_gate_sum=(1.0 if use_contrastive else None),
+            )
+            moe_cal.set_router_only_mode(True)
+            moe_cal.gradient_checkpointing_enable()
+            opt_c = torch.optim.AdamW(moe_cal.get_expert_optimizer_groups(router_lr=2e-3))
+            moe_cal.train()
+            stream_list = [dom_streams[d] for d in domains]
+            for step in range(1, args.calib_steps + 1):
+                d_idx = (step - 1) % len(stream_list)
+                x, m = sample_mixed_batch(stream_list[d_idx], gen_train, args.micro_batch, domain_ratio=0.75)
+                x, m = x.to(device), m.to(device)
+                opt_c.zero_grad(set_to_none=True)
+                if use_contrastive:
+                    # Multi-label contrastive targets [B, T, 5]: 1.0 on active domain, 0.0 on siblings & general replay!
+                    b_sz, seq_l = x.shape
+                    tgt_5 = torch.zeros((b_sz, seq_l, len(domains)), device=device, dtype=torch.float32)
+                    tgt_5[m > 0.5, :, d_idx] = 1.0
+                    with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp):
+                        out = moe_cal(x, labels=x, return_logits=False, domain_targets=tgt_5, router_loss_weight=0.35)
+                else:
+                    with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp):
+                        out = moe_cal(x, labels=x, return_logits=False, router_loss_weight=0.0)
+                out.loss.backward()
+                opt_c.step()
+            ev_cal = evaluate_all(moe_cal, eval_sets, device, dtype)
+            results[cal_name] = ev_cal
+            print(f"\n=== 5-Expert {cal_name} (+{args.calib_steps} steps) ===", flush=True)
+            for dn, v in ev_cal.items():
+                print(f"  {dn:12s}: PPL {base_ev[dn]['ppl']:6.2f} -> {v['ppl']:6.2f} | null={v['null_pct']:4.1f}% | loads={v['loads']}", flush=True)
+            del moe_cal, opt_c
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
 
         out_json = out_dir / "sibling_5domain_results.json"
         out_json.write_text(json.dumps(results, indent=2), encoding="utf-8")

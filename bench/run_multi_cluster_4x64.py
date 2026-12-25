@@ -201,10 +201,16 @@ def main() -> None:
         print(f"\n=== Unmasking ALL {n_global} Global Experts (~1.87B Total, 0 Retraining!) ===", flush=True)
         meta_u, tens_u = average_subset_packages(pkgs, out_path=out_dir / "global_208.safetensors")
 
-        for k_eval in (args.top_k, args.top_k * 2):
+        eval_variants = [
+            (f"top{args.top_k}", args.top_k, None),
+            (f"top{args.top_k * 2}_raw", args.top_k * 2, None),
+            (f"top{args.top_k * 2}_capped", args.top_k * 2, float(args.top_k)),
+        ]
+        for tag, k_eval, cap in eval_variants:
             g_dcfg = DeltaExpertConfig(
                 expert_dim=args.expert_dim, num_local_experts=n_global, top_k=k_eval,
-                routing_mode="cosine_sigmoid", null_threshold=0.5, per_loop_alpha=True, anchor_dropout_p=0.0,
+                routing_mode="cosine_sigmoid", null_threshold=0.5, max_gate_sum=cap,
+                per_loop_alpha=True, anchor_dropout_p=0.0,
             )
             g_moe = CrowdV17DeltaMoE(anchor, g_dcfg, freeze_anchor=True, global_expert_ids=meta_u.global_expert_ids)
             g_moe.delta_banks.to(device=device, dtype=dtype)
@@ -216,7 +222,7 @@ def main() -> None:
 
             ev = evaluate_all(g_moe, eval_sets, device, dtype)
             # Measure fast zero-sync T=1 decode speed on 208-expert global MoE!
-            if k_eval == args.top_k:
+            if tag == f"top{args.top_k}":
                 g_moe.set_collect_stats(False)
                 g_moe.eval()
                 probe_ids = torch.randint(4, 1000, (1, 32), device=device)
@@ -253,8 +259,8 @@ def main() -> None:
                 }
                 for dn, v in ev.items()
             }
-            results[f"global_208_zero_coord_top{k_eval}"] = compact
-            print(f"\n=== Global 208 Zero-Coord Top-{k_eval} ===", flush=True)
+            results[f"global_208_zero_coord_{tag}"] = compact
+            print(f"\n=== Global 208 Zero-Coord {tag} ===", flush=True)
             for dn, v in compact.items():
                 print(f"  {dn:8s}: PPL {base_ev[dn]['ppl']:6.2f} -> {v['ppl']:6.2f} | null={v['null_pct']:4.1f}% | {v['cluster_slots']}", flush=True)
             del g_moe

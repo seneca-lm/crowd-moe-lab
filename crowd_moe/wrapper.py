@@ -187,6 +187,7 @@ class CrowdV17DeltaMoE(nn.Module):
         top_k: int = 2,
         null_threshold: float | None = None,
         anchor_dropout_p: float = 0.0,
+        max_gate_sum: float | None = None,
     ) -> "CrowdV17DeltaMoE":
         """Instantiates a Plug-and-Play MoE directly from independently trained `.safetensors` files."""
         from .merge import merge_expert_packages
@@ -201,6 +202,7 @@ class CrowdV17DeltaMoE(nn.Module):
             routing_mode=meta.routing_mode,
             temperature=meta.temperature,
             null_threshold=meta.null_threshold,
+            max_gate_sum=max_gate_sum,
             per_loop_alpha=meta.per_loop_alpha,
             anchor_dropout_p=anchor_dropout_p,
         )

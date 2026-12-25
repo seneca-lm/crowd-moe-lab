@@ -42,6 +42,7 @@ class CosineSigmoidRouter(nn.Module):
         null_threshold: float = 0.5,
         init_bias: float = 0.0,
         renormalize_topk: bool = False,
+        max_gate_sum: float | None = None,
         balance_gamma: float = 0.001,
         repulsion_margin: float = 0.35,
         repulsion_weight: float = 0.05,
@@ -57,6 +58,7 @@ class CosineSigmoidRouter(nn.Module):
         self.temperature = float(temperature)
         self.null_threshold = float(null_threshold)
         self.renormalize_topk = bool(renormalize_topk)
+        self.max_gate_sum = float(max_gate_sum) if max_gate_sum is not None else None
         self.balance_gamma = float(balance_gamma)
         self.repulsion_margin = float(repulsion_margin)
         self.repulsion_weight = float(repulsion_weight)
@@ -188,6 +190,14 @@ class CosineSigmoidRouter(nn.Module):
                 if self.renormalize_topk and k_eff > 1:
                     denom = topk_w.sum(dim=-1, keepdim=True)
                     topk_w = torch.where(denom > 0.0, topk_w / denom.clamp_min(1e-6), topk_w)
+                elif self.max_gate_sum is not None and self.max_gate_sum > 0.0 and k_eff > 1:
+                    denom = topk_w.sum(dim=-1, keepdim=True)
+                    cap_scale = torch.where(
+                        denom > self.max_gate_sum,
+                        self.max_gate_sum / denom.clamp_min(1e-6),
+                        torch.ones_like(denom),
+                    )
+                    topk_w = topk_w * cap_scale
         else:
             # Masked Softmax baseline (explicitly included to ablate logit drift in Phase 2)
             probs = F.softmax(logits, dim=-1)

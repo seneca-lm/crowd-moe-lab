@@ -28,6 +28,7 @@ class DeltaExpertConfig:
     null_threshold: float = 0.5
     router_init_bias: float = 0.0
     renormalize_topk: bool = False
+    max_gate_sum: float | None = None  # Budget-capped Top-k scaling (prevents residual overshoot when K_eval > K_train)
     per_loop_alpha: bool = True  # Separate tanh(alpha[lp]) for Core Loop 0 vs Loop 1
     anchor_dropout_p: float = 0.30  # Stochastic Anchor Dropout for cross-layer composability
     anchor_dropout_mode: str = "layer"  # "layer" or "token"
@@ -92,6 +93,7 @@ class DeltaExpertBank(nn.Module):
             null_threshold=cfg.null_threshold,
             init_bias=cfg.router_init_bias,
             renormalize_topk=cfg.renormalize_topk,
+            max_gate_sum=cfg.max_gate_sum,
             balance_gamma=cfg.balance_gamma,
             repulsion_margin=cfg.repulsion_margin,
             repulsion_weight=cfg.repulsion_weight,
