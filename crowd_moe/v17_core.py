@@ -982,17 +982,37 @@ class CrowdV17Anchor(nn.Module):
         engram_path: str | Path | None = None,
         strict_core: bool = True,
     ) -> dict[str, list[str]]:
-        """Loads CrowdGPT's split `model_bf16.safetensors` (+ optional `engram_bf16.safetensors`)."""
+        """Loads CrowdGPT's split `model_bf16.safetensors` (+ optional `engram_bf16.safetensors`).
+
+        Supports BOTH:
+          1. CrowdGPT production flat-vector format (`{"weights": 1D tensor}` in `core_named_parameters()` order)
+          2. Standard Hugging Face named-tensor state_dict format.
+        """
         from safetensors.torch import load_file
 
         core_sd = load_file(str(model_path), device="cpu")
-        if self.config.tie_word_embeddings and "lm_head.weight" not in core_sd and "embed_tokens.weight" in core_sd:
-            core_sd["lm_head.weight"] = core_sd["embed_tokens.weight"]
-        missing, unexpected = self.load_state_dict(core_sd, strict=False)
-        # Engram table is intentionally loaded from the separate file
-        missing_core = [k for k in missing if k != "engram.table.weight"]
-        if strict_core and (missing_core or unexpected):
-            raise RuntimeError(f"Split core load mismatch: missing={missing_core}, unexpected={unexpected}")
+        missing_core: list[str] = []
+        unexpected: list[str] = []
+
+        if list(core_sd.keys()) == ["weights"] and core_sd["weights"].ndim == 1:
+            flat = core_sd["weights"]
+            params = self.core_named_parameters()
+            expected_n = sum(p.numel() for _, p in params)
+            if flat.numel() != expected_n:
+                raise RuntimeError(f"Flat core tensor length {flat.numel():,} != expected {expected_n:,}")
+            offset = 0
+            with torch.no_grad():
+                for _, p in params:
+                    n = p.numel()
+                    p.copy_(flat[offset : offset + n].view_as(p).to(dtype=p.dtype))
+                    offset += n
+        else:
+            if self.config.tie_word_embeddings and "lm_head.weight" not in core_sd and "embed_tokens.weight" in core_sd:
+                core_sd["lm_head.weight"] = core_sd["embed_tokens.weight"]
+            missing, unexpected = self.load_state_dict(core_sd, strict=False)
+            missing_core = [k for k in missing if k != "engram.table.weight"]
+            if strict_core and (missing_core or unexpected):
+                raise RuntimeError(f"Split core load mismatch: missing={missing_core}, unexpected={unexpected}")
 
         if engram_path is not None and Path(engram_path).exists() and self.engram is not None:
             eng_sd = load_file(str(engram_path), device="cpu")
@@ -1005,7 +1025,7 @@ class CrowdV17Anchor(nn.Module):
             else:
                 raise RuntimeError(f"Could not locate Engram table tensor in {engram_path}: keys={list(eng_sd.keys())}")
             with torch.no_grad():
-                self.engram.table.weight.copy_(tbl.to(dtype=self.engram.table.weight.dtype))
+                self.engram.table.weight.copy_(tbl.view_as(self.engram.table.weight).to(dtype=self.engram.table.weight.dtype))
 
         if self.config.tie_word_embeddings:
             self.lm_head.weight = self.embed_tokens.weight
