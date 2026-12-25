@@ -133,21 +133,23 @@ class CosineSigmoidRouter(nn.Module):
 
                 pos_mask = tgt > 0.5
                 neg_mask = ~pos_mask
-                sub_losses: list[torch.Tensor] = []
-                if pos_mask.any():
-                    sub_losses.append(
-                        F.binary_cross_entropy_with_logits(topk_logits[pos_mask], torch.ones_like(topk_logits[pos_mask]))
+                n_pos = int(pos_mask.sum().item())
+                n_neg = int(neg_mask.sum().item())
+                n_tot = max(1, n_pos + n_neg)
+                weighted_loss = torch.zeros((), device=logits.device, dtype=torch.float32)
+                if n_pos > 0:
+                    pos_bce = F.binary_cross_entropy_with_logits(
+                        topk_logits[pos_mask], torch.ones_like(topk_logits[pos_mask])
                     )
-                if neg_mask.any():
-                    # Suppress ONLY the top-k highest-scoring local logits (hard negatives) on replay
-                    # tokens so positive (80% * k) vs negative (20% * k) pulls stay balanced without
-                    # causing downward bias collapse on large M=64..128 subsets!
+                    weighted_loss = weighted_loss + (float(n_pos) / float(n_tot)) * pos_bce
+                if n_neg > 0:
+                    # Suppress ONLY top-k hardest-negative logits weighted by true replay fraction (20%),
+                    # preserving exact 4:1 pos/neg balance so all Top-k slots fire on domain tokens!
                     neg_topk = torch.topk(logits[neg_mask], k=k_sup, dim=-1).values
-                    sub_losses.append(
-                        F.binary_cross_entropy_with_logits(neg_topk, torch.zeros_like(neg_topk))
-                    )
-                if sub_losses:
-                    aux_losses.append(torch.stack(sub_losses).mean())
+                    neg_bce = F.binary_cross_entropy_with_logits(neg_topk, torch.zeros_like(neg_topk))
+                    weighted_loss = weighted_loss + (float(n_neg) / float(n_tot)) * neg_bce
+                if n_pos > 0 or n_neg > 0:
+                    aux_losses.append(weighted_loss)
             else:
                 bce = F.binary_cross_entropy_with_logits(logits, tgt)
                 aux_losses.append(bce)
