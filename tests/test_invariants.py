@@ -21,6 +21,7 @@ import sys
 import tempfile
 
 import torch
+import torch.nn as nn
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -98,7 +99,8 @@ def test_3_strict_causality():
     moe = CrowdV17DeltaMoE(anchor, dcfg).eval()
     with torch.no_grad():
         for bank in moe.delta_banks.values():
-            bank.alpha.fill_(0.4)
+            nn.init.normal_(bank.down_proj, mean=0.0, std=0.05)
+            bank.alpha.fill_(0.8)
 
     prefix = torch.randint(4, cfg.vocab_size, (2, 18))
     seq_a = torch.cat([prefix, torch.randint(4, cfg.vocab_size, (2, 12))], dim=1)
@@ -121,7 +123,8 @@ def test_4_cache_decode_parity():
     moe = CrowdV17DeltaMoE(anchor, dcfg).eval()
     with torch.no_grad():
         for bank in moe.delta_banks.values():
-            bank.alpha.fill_(0.35)
+            nn.init.normal_(bank.down_proj, mean=0.0, std=0.05)
+            bank.alpha.fill_(0.7)
 
     x = torch.randint(4, cfg.vocab_size, (2, 22))
     with torch.no_grad():
@@ -158,7 +161,7 @@ def test_5_frozen_anchor_gradient_isolation_with_checkpointing():
     x = torch.randint(4, cfg.vocab_size, (2, 20))
     dom = torch.tensor([1.0, 0.0])
 
-    # Step 0: alpha is 0.0 -> alpha & router must ALREADY get non-zero gradients!
+    # Step 0: down_proj is 0.0 (zero_down init) -> down_proj & router must ALREADY get non-zero O(1) gradients!
     out0 = moe(x, labels=x, return_logits=False, domain_targets=dom, router_loss_weight=0.5)
     assert out0.loss is not None and out0.router_aux_loss is not None
     out0.loss.backward()
@@ -168,22 +171,22 @@ def test_5_frozen_anchor_gradient_isolation_with_checkpointing():
         assert p.grad is None, f"Anchor param {name} leaked gradient!"
 
     for blk_name, bank in moe.delta_banks.items():
-        assert bank.alpha.grad is not None and bank.alpha.grad.abs().sum().item() > 0.0, f"{blk_name}.alpha zero grad!"
+        assert bank.down_proj.grad is not None and bank.down_proj.grad.abs().sum().item() > 0.0, f"{blk_name}.down_proj zero grad at Step 0!"
         assert bank.router.keys.grad is not None and bank.router.keys.grad.abs().sum().item() > 0.0, f"{blk_name}.router.keys zero grad!"
         assert bank.router.bias.grad is not None and bank.router.bias.grad.abs().sum().item() > 0.0, f"{blk_name}.router.bias zero grad!"
 
-    # Step 1: after moving alpha != 0, gate_proj / up_proj / down_proj all get non-zero gradients
+    # Step 1: after moving down_proj != 0, ALL params (gate_proj, up_proj, down_proj, alpha) get finite non-zero grads
     moe.zero_grad(set_to_none=True)
     with torch.no_grad():
         for bank in moe.delta_banks.values():
-            bank.alpha.fill_(0.15)
+            bank.down_proj.add_(0.02)
     out1 = moe(x, labels=x, return_logits=False, domain_targets=dom, router_loss_weight=0.5)
     out1.loss.backward()
     for blk_name, bank in moe.delta_banks.items():
-        for pname in ("gate_proj", "up_proj", "down_proj"):
+        for pname in ("gate_proj", "up_proj", "down_proj", "alpha"):
             g = getattr(bank, pname).grad
             assert g is not None and g.abs().sum().item() > 0.0 and torch.isfinite(g).all(), f"{blk_name}.{pname} bad grad"
-    print("[PASS 5] Frozen Anchor Isolation + Step 0/1 Grad Flow (with Grad Checkpointing ON)")
+    print("[PASS 5] Frozen Anchor Isolation + Step 0/1 Full O(1) Grad Flow (with Grad Checkpointing ON)")
 
 
 def test_6_per_loop_alpha_conditioning():
@@ -195,10 +198,12 @@ def test_6_per_loop_alpha_conditioning():
 
     x = torch.randint(4, cfg.vocab_size, (1, 12))
     with torch.no_grad():
+        for name, bank in moe.delta_banks.items():
+            nn.init.normal_(bank.down_proj, mean=0.0, std=0.05)
         # Activate ONLY loop 0 in core, keep loop 1 at 0
         for name, bank in moe.delta_banks.items():
             if name.startswith("core_"):
-                bank.alpha[:, 0] = 0.5
+                bank.alpha[:, 0] = 1.0
                 bank.alpha[:, 1] = 0.0
         l_lp0 = moe(x).logits
 
@@ -206,7 +211,7 @@ def test_6_per_loop_alpha_conditioning():
         for name, bank in moe.delta_banks.items():
             if name.startswith("core_"):
                 bank.alpha[:, 0] = 0.0
-                bank.alpha[:, 1] = 0.5
+                bank.alpha[:, 1] = 1.0
         l_lp1 = moe(x).logits
 
     diff = (l_lp0 - l_lp1).abs().max().item()
@@ -225,7 +230,8 @@ def test_7_stochastic_anchor_dropout():
     moe = CrowdV17DeltaMoE(anchor, dcfg)
     with torch.no_grad():
         for bank in moe.delta_banks.values():
-            bank.alpha.fill_(0.5)
+            nn.init.normal_(bank.down_proj, mean=0.0, std=0.05)
+            bank.alpha.fill_(1.0)
 
     x = torch.randint(4, cfg.vocab_size, (1, 10))
     # Eval must be 100% deterministic (0 dropout)

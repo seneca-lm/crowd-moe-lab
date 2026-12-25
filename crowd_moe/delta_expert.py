@@ -35,7 +35,9 @@ class DeltaExpertConfig:
     balance_gamma: float = 0.001
     repulsion_margin: float = 0.35
     repulsion_weight: float = 0.05
-    init_std: float = 0.01
+    init_mode: str = "zero_down"  # "zero_down" (LoRA-style full Step-0 grad) or "zero_alpha" (legacy)
+    init_alpha: float = 1.0  # Scale parameter; effective scale = 2 * tanh(0.5 * alpha) (~0.924 at 1.0)
+    init_std: float = 0.02  # Used only when init_mode == "zero_alpha"
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -100,11 +102,22 @@ class DeltaExpertBank(nn.Module):
         self._last_stats: dict[str, Any] = {}
 
     def reset_parameters(self) -> None:
-        std = float(self.cfg.init_std)
-        nn.init.normal_(self.gate_proj, mean=0.0, std=std)
-        nn.init.normal_(self.up_proj, mean=0.0, std=std)
-        nn.init.normal_(self.down_proj, mean=0.0, std=std / math.sqrt(2.0))
-        nn.init.zeros_(self.alpha)
+        if self.cfg.init_mode == "zero_down":
+            # LoRA-style Zero-Output Init:
+            #   - gate_proj & up_proj have Kaiming/He-scale O(1) variance
+            #   - down_proj = 0.0 -> bit-exact Step-0 identity to Crowd-v1.7 AND immediate O(1) grads!
+            #   - alpha = init_alpha (default 1.0) -> bounded scale 2*tanh(0.5*alpha) starts active (~0.924)
+            in_std = 1.0 / math.sqrt(float(self.hidden_size))
+            nn.init.normal_(self.gate_proj, mean=0.0, std=in_std)
+            nn.init.normal_(self.up_proj, mean=0.0, std=in_std)
+            nn.init.zeros_(self.down_proj)
+            nn.init.constant_(self.alpha, float(self.cfg.init_alpha))
+        else:
+            std = float(self.cfg.init_std)
+            nn.init.normal_(self.gate_proj, mean=0.0, std=std)
+            nn.init.normal_(self.up_proj, mean=0.0, std=std)
+            nn.init.normal_(self.down_proj, mean=0.0, std=std / math.sqrt(2.0))
+            nn.init.zeros_(self.alpha)
 
     def _alpha_slot(self, loop_idx: int) -> int:
         if self.num_alpha_slots == 1 or loop_idx < 0:
@@ -147,7 +160,8 @@ class DeltaExpertBank(nn.Module):
         )
 
         slot = self._alpha_slot(loop_idx)
-        alpha_vec = torch.tanh(self.alpha[:, slot]).to(orig_dtype)  # [M]
+        # Smoothly bounded output scale in (-2, +2); ~0.924 at alpha=1.0, exact 0.0 at alpha=0.0
+        alpha_vec = (2.0 * torch.tanh(0.5 * self.alpha[:, slot])).to(orig_dtype)  # [M]
 
         # Stochastic Anchor Dropout (no 1/(1-p) rescaling so alpha stays calibrated for eval!)
         p_drop = float(self.cfg.anchor_dropout_p) if self.training else 0.0
