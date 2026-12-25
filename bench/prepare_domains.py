@@ -69,11 +69,12 @@ def classify_text(text: str) -> str:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Split tokenized uint16 shards into domain-specific train/val bins.")
-    p.add_argument("--input-glob", type=str, required=True, help="Glob matching uint16 .bin shards")
+    p.add_argument("--input-glob", nargs="+", required=True, help="One or more globs matching uint16 .bin shards")
     p.add_argument("--tokenizer", type=str, required=True, help="Path to tokenizer.json")
     p.add_argument("--eos-id", type=int, default=65473, help="EOS token id (65473 for Crowd-v1.7, 1 for SENECA v4)")
-    p.add_argument("--max-files", type=int, default=8)
-    p.add_argument("--max-tokens-per-domain", type=int, default=8_000_000)
+    p.add_argument("--max-files", type=int, default=32)
+    p.add_argument("--min-file-bytes", type=int, default=1_000_000, help="Skip tiny helper/canary .bin files")
+    p.add_argument("--max-tokens-per-domain", type=int, default=16_000_000)
     p.add_argument("--min-doc-tokens", type=int, default=96)
     p.add_argument("--val-ratio", type=float, default=0.10)
     p.add_argument("--out-dir", type=str, required=True)
@@ -83,9 +84,12 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     tok = Tokenizer.from_file(args.tokenizer)
-    files = sorted(glob.glob(args.input_glob))[: args.max_files]
+    matched: list[str] = []
+    for pat in args.input_glob:
+        matched.extend(sorted(glob.glob(pat)))
+    files = [fp for fp in dict.fromkeys(matched) if Path(fp).stat().st_size >= args.min_file_bytes][: args.max_files]
     if not files:
-        raise FileNotFoundError(f"No files matched {args.input_glob}")
+        raise FileNotFoundError(f"No files >= {args.min_file_bytes}B matched {args.input_glob}")
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
