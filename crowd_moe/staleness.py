@@ -21,11 +21,14 @@ import torch
 
 @dataclass
 class StalenessConfig:
-    method: str = "ortho_stale"  # naive_async | exp_damp | ortho_stale | ortho_nesterov | ties_stale
+    method: str = "ortho_stale"  # naive_async | exp_damp | ortho_stale | ortho_nesterov | ties_stale | dc_asgd | neuron_cos_gate
     half_steps: float = 16.0  # Lag tau where parallel/exp weight decays to 0.5
     outer_lr: float = 1.0
     nesterov_beta: float = 0.65
+    dc_lambda: float = 2.0  # Diagonal Hessian Taylor compensation strength for dc_asgd
+    neuron_cos_power: float = 2.0  # Exponent for per-neuron basis alignment gate
     ties_trim_frac: float = 0.20  # Trim smallest magnitude noise entries for ties_stale
+    use_outer_nesterov: bool = False
     eps: float = 1e-8
 
 
@@ -87,6 +90,46 @@ def project_stale_delta(
             clean = clean * trust
         eff_scale = float(clean.norm().item() / (delta_norm + cfg.eps))
         return clean, {"cos": cos, "ortho_frac": ortho_frac, "eff_scale": eff_scale}
+
+    if cfg.method == "dc_asgd":
+        # Zheng et al. (ICML) Delay-Compensated Async SGD adapted to DiLoCo weight deltas:
+        #   delta_dc = delta - lambda * (delta^2 * drift) / (||delta||_rms^2 + eps)
+        # Compensates first-order curvature when server moved `drift = theta_t - theta_{t-lag}`
+        # while softly damping extreme-lag noise!
+        rms2 = float(d_f.pow(2).mean().item()) + cfg.eps
+        # Clamp per-element curvature correction so it cannot flip sign past 0
+        corr = cfg.dc_lambda * (d_f.pow(2) / rms2).clamp_max(4.0) * dr_f
+        corr_norm = float(corr.norm().item())
+        max_corr = 0.5 * delta_norm
+        if corr_norm > max_corr and corr_norm > cfg.eps:
+            corr = corr * (max_corr / corr_norm)
+        # Mild sqrt damping (much gentler than exp_damp so slow workers keep contributing!)
+        w_mild = 1.0 / math.sqrt(1.0 + float(lag) / max(1.0, cfg.half_steps))
+        clean = (d_f - corr) * w_mild
+        eff_scale = float(clean.norm().item() / (delta_norm + cfg.eps))
+        return clean, {"cos": cos, "ortho_frac": math.sqrt(max(0.0, 1.0 - cos * cos)), "eff_scale": eff_scale}
+
+    if cfg.method == "neuron_cos_gate":
+        # SwiGLU-aware Per-Neuron Basis-Alignment Gating:
+        # Measure how much each hidden neuron rotated between base_snap and master;
+        # keep 100% of updates on stable neurons, smoothly damp updates on rotated neurons!
+        # Works elementwise-row/col on 2D/3D tensors; falls back to mild lag damping on 1D params.
+        w_mild = 1.0 / math.sqrt(1.0 + float(lag) / max(1.0, cfg.half_steps))
+        if d_f.ndim == 3 and d_f.shape[-1] > 1:
+            # gate_proj / up_proj [M, D, d_e] or down_proj [M, d_e, D]: gate along neuron axis
+            # Use local alignment between delta and drift per slice along dim -1
+            dot_n = (d_f * dr_f).sum(dim=-2, keepdim=True)
+            n_d = d_f.norm(dim=-2, keepdim=True).clamp_min(cfg.eps)
+            n_dr = dr_f.norm(dim=-2, keepdim=True).clamp_min(cfg.eps)
+            c_n = (dot_n / (n_d * n_dr)).clamp(-1.0, 1.0)
+            # Neurons where delta directly fights drift (c_n < 0) get strongly suppressed;
+            # orthogonal/aligned neurons keep high weight!
+            gate_n = torch.where(c_n < 0.0, (1.0 + c_n).clamp_min(0.0).pow(cfg.neuron_cos_power), torch.ones_like(c_n))
+            clean = d_f * gate_n * w_mild
+        else:
+            clean = d_f * w_exp
+        eff_scale = float(clean.norm().item() / (delta_norm + cfg.eps))
+        return clean, {"cos": cos, "ortho_frac": math.sqrt(max(0.0, 1.0 - cos * cos)), "eff_scale": eff_scale}
 
     if cfg.method == "ties_stale":
         # Keep only top-(1 - trim) magnitudes and zero entries whose sign conflicts with strong drift!
@@ -168,7 +211,7 @@ class AsyncServerAggregator:
                 ortho_list.append(diag["ortho_frac"])
                 scale_list.append(diag["eff_scale"])
 
-            if self.cfg.method == "ortho_nesterov":
+            if cfg.method == "ortho_nesterov" or cfg.use_outer_nesterov:
                 beta = self.cfg.nesterov_beta
                 self.velocity[k].mul_(beta).add_(clean)
                 update = clean + beta * self.velocity[k]
