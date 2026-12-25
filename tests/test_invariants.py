@@ -452,7 +452,26 @@ def test_11_vectorized_dispatcher_exact_parity():
     assert bank.gate_proj.grad[11].abs().max().item() == 0.0, "Inactive expert leaked gate_proj grad!"
     assert bank.up_proj.grad[11].abs().max().item() == 0.0, "Inactive expert leaked up_proj grad!"
     assert bank.down_proj.grad[11].abs().max().item() == 0.0, "Inactive expert leaked down_proj grad!"
-    print("[PASS 11] Vectorized 3-GEMM & Decode Dispatcher Exact Parity + Zero Inactive Grad OK")
+    # Verify Path C (Chunked Active-Expert Fused 3-GEMM when M * d_e > 8192) exact parity!
+    dcfg_big = DeltaExpertConfig(expert_dim=512, num_local_experts=20, top_k=2, null_threshold=0.0)
+    bank_big = DeltaExpertBank(hidden_size=32, cfg=dcfg_big).eval()
+    with torch.no_grad():
+        nn.init.normal_(bank_big.down_proj, mean=0.0, std=0.05)
+    h_big = torch.randn(16, 32)
+    idx_big = torch.stack([torch.randperm(18)[:2] for _ in range(16)], dim=0)  # experts 18, 19 never selected
+    w_big = torch.rand(16, 2)
+    a_big = 2.0 * torch.tanh(0.5 * bank_big.alpha[:, 0])
+    ref_big = torch.zeros_like(h_big)
+    for e in range(20):
+        sel = (idx_big == e) & (w_big > 0.0)
+        if not sel.any():
+            continue
+        tp, kp = torch.nonzero(sel, as_tuple=True)
+        ref_big.index_add_(0, tp, bank_big._run_expert_swiglu(h_big[tp], e) * (w_big[tp, kp] * a_big[e]).unsqueeze(-1))
+    vec_big = bank_big._run_multi_expert_vectorized(h_big, idx_big, w_big, a_big)
+    diff_big = (ref_big - vec_big).abs().max().item()
+    assert diff_big < 1e-4, f"Path C Chunked Active 3-GEMM parity failed: {diff_big}"
+    print("[PASS 11] Vectorized Paths A/B/C (Chunked Active 3-GEMM) Exact Parity + Zero Inactive Grad OK")
 
 
 def test_12_ortho_stale_geometry():
@@ -470,14 +489,23 @@ def test_12_ortho_stale_geometry():
     delta_pos = torch.tensor([4.0, 3.0, 0.0, 0.0])
     clean_p, _ = project_stale_delta(delta_pos, drift, lag=16, cfg=StalenessConfig(method="ortho_stale", half_steps=16.0))
     assert abs(clean_p[0].item() - 2.0) < 1e-6 and abs(clean_p[1].item() - 3.0) < 1e-6, f"Unexpected pos damping: {clean_p}"
-    # Verify AsyncServerAggregator across all new v2 methods (`dc_asgd`, `neuron_cos_gate`, `use_outer_nesterov`)
+    # Verify AsyncServerAggregator across all new v2/v3 methods (`dc_asgd`, `neuron_cos_gate`, `adamw`, `FedBuff`, `Polyak EMA`, `Router Shield`)
     from crowd_moe.staleness import AsyncServerAggregator
-    for meth, nest in (("dc_asgd", True), ("neuron_cos_gate", False), ("exp_damp", True)):
-        srv = AsyncServerAggregator({"w": torch.randn(1, 8, 4)}, StalenessConfig(method=meth, use_outer_nesterov=nest))
-        srv.apply_delta(0, {"w": torch.randn(1, 8, 4) * 0.1})
-        srv.apply_delta(0, {"w": torch.randn(1, 8, 4) * 0.1})
-        assert torch.isfinite(srv.master["w"]).all()
-    print("[PASS 12] OrthoStale, DC-ASGD, NeuronGate & Outer Nesterov Aggregator Checks OK")
+    for scfg_t in (
+        StalenessConfig(method="dc_asgd", use_outer_nesterov=True),
+        StalenessConfig(method="neuron_cos_gate"),
+        StalenessConfig(method="exp_damp", outer_opt="adamw", router_half_steps=3.0, clip_stale_norm=True, polyak_ema_decay=0.8),
+        StalenessConfig(method="exp_damp", outer_opt="nesterov", nesterov_warmup_rounds=1, buffer_size=2, clip_stale_norm=True),
+    ):
+        srv = AsyncServerAggregator(
+            {"core_0.down_proj": torch.randn(1, 8, 4), "core_0.router.keys": torch.randn(1, 4)},
+            scfg_t,
+        )
+        srv.apply_delta(0, {"core_0.down_proj": torch.randn(1, 8, 4) * 0.1, "core_0.router.keys": torch.randn(1, 4) * 0.1})
+        srv.apply_delta(0, {"core_0.down_proj": torch.randn(1, 8, 4) * 0.1, "core_0.router.keys": torch.randn(1, 4) * 0.1})
+        srv.flush_buffer()
+        assert torch.isfinite(srv.eval_weights()["core_0.down_proj"]).all()
+    print("[PASS 12] OrthoStale, DC-ASGD, NeuronGate, Outer AdamW, FedBuff & Router-Lag Shield Checks OK")
 
 
 def test_13_sota_sidecars_identity_and_cache_parity():

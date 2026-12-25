@@ -23,12 +23,23 @@ import torch
 class StalenessConfig:
     method: str = "ortho_stale"  # naive_async | exp_damp | ortho_stale | ortho_nesterov | ties_stale | dc_asgd | neuron_cos_gate
     half_steps: float = 16.0  # Lag tau where parallel/exp weight decays to 0.5
+    router_half_steps: float | None = None  # Steeper lag decay for router keys/biases (Router-Lag Shield!)
     outer_lr: float = 1.0
+    outer_opt: str = "sgd"  # sgd | nesterov | adamw
     nesterov_beta: float = 0.65
+    nesterov_warmup_rounds: int = 0  # Disable outer momentum on cold-start rounds to avoid early overshoot
+    adam_beta1: float = 0.75
+    adam_beta2: float = 0.95
+    adam_eps: float = 1e-6
+    adam_lr: float = 0.015  # Outer AdamW step size (used when outer_opt == 'adamw')
     dc_lambda: float = 2.0  # Diagonal Hessian Taylor compensation strength for dc_asgd
     neuron_cos_power: float = 2.0  # Exponent for per-neuron basis alignment gate
     ties_trim_frac: float = 0.20  # Trim smallest magnitude noise entries for ties_stale
-    use_outer_nesterov: bool = False
+    use_outer_nesterov: bool = False  # Legacy alias for outer_opt == 'nesterov'
+    clip_stale_norm: bool = False  # Cap stale delta norm against EMA of fresh delta norms (kills Step-0 bombs!)
+    stale_norm_mult: float = 1.25
+    buffer_size: int = 1  # FedBuff micro-buffer (>1 averages B lag-weighted deltas before outer step)
+    polyak_ema_decay: float | None = None  # Optional Polyak-Ruppert EMA master for lower-variance eval
     eps: float = 1e-8
 
 
@@ -163,10 +174,63 @@ class AsyncServerAggregator:
         self.cfg = cfg
         self.max_history = int(max_history)
         self.step: int = 0
+        self.outer_step: int = 0
         self.master: dict[str, torch.Tensor] = _clone_state_fp32(initial_params)
+        self.ema_master: dict[str, torch.Tensor] = _clone_state_fp32(initial_params)
         self.velocity: dict[str, torch.Tensor] = {k: torch.zeros_like(v) for k, v in self.master.items()}
+        self.adam_v: dict[str, torch.Tensor] = {k: torch.zeros_like(v) for k, v in self.master.items()}
+        self._ema_norm: dict[str, float] = {}
+        self._buf_accum: dict[str, torch.Tensor] = {k: torch.zeros_like(v) for k, v in self.master.items()}
+        self._buf_count: int = 0
         self.history: dict[int, dict[str, torch.Tensor]] = {0: _clone_state_fp32(self.master)}
         self.stats_log: list[dict[str, float]] = []
+
+    def eval_weights(self) -> dict[str, torch.Tensor]:
+        """Returns Polyak EMA weights if enabled, otherwise live `self.master`."""
+        return self.ema_master if self.cfg.polyak_ema_decay is not None else self.master
+
+    def _apply_outer_step(self, update_map: dict[str, torch.Tensor]) -> None:
+        self.outer_step += 1
+        opt_mode = self.cfg.outer_opt
+        if opt_mode == "sgd" and (self.cfg.method == "ortho_nesterov" or self.cfg.use_outer_nesterov):
+            opt_mode = "nesterov"
+
+        for k, clean in update_map.items():
+            if opt_mode == "adamw":
+                b1, b2 = self.cfg.adam_beta1, self.cfg.adam_beta2
+                self.velocity[k].mul_(b1).add_(clean, alpha=1.0 - b1)
+                self.adam_v[k].mul_(b2).addcmul_(clean, clean, value=1.0 - b2)
+                m_hat = self.velocity[k] / (1.0 - b1 ** self.outer_step)
+                v_hat = self.adam_v[k] / (1.0 - b2 ** self.outer_step)
+                # Scale adaptive step by RMS of incoming clean delta so adam_lr stays dimension-invariant!
+                step_dir = m_hat / (v_hat.sqrt() + self.cfg.adam_eps)
+                target_rms = float(clean.pow(2).mean().sqrt().item())
+                cur_rms = float(step_dir.pow(2).mean().sqrt().item()) + self.cfg.eps
+                # Blend normalized AdamW direction with clean RMS scale controlled by outer_lr
+                step_vec = step_dir * (min(self.cfg.adam_lr, target_rms / cur_rms * self.cfg.outer_lr) if self.cfg.adam_lr > 0 else (target_rms / cur_rms * self.cfg.outer_lr))
+                self.master[k].add_(step_vec)
+            elif opt_mode == "nesterov" and self.outer_step > self.cfg.nesterov_warmup_rounds:
+                beta = self.cfg.nesterov_beta
+                self.velocity[k].mul_(beta).add_(clean)
+                update = clean + beta * self.velocity[k]
+                self.master[k].add_(update, alpha=self.cfg.outer_lr)
+            else:
+                self.master[k].add_(clean, alpha=self.cfg.outer_lr)
+
+            if self.cfg.polyak_ema_decay is not None:
+                d_ema = float(self.cfg.polyak_ema_decay)
+                # Bias-free ramp so early EMA tracks master quickly instead of lagging at Step 0
+                eff_d = min(d_ema, (self.outer_step - 1) / float(self.outer_step + 1))
+                self.ema_master[k].mul_(eff_d).add_(self.master[k], alpha=1.0 - eff_d)
+
+    def flush_buffer(self) -> None:
+        """Flushes any partial FedBuff accumulation before final eval."""
+        if self._buf_count > 0:
+            avg_map = {k: v / float(self._buf_count) for k, v in self._buf_accum.items()}
+            self._apply_outer_step(avg_map)
+            for v in self._buf_accum.values():
+                v.zero_()
+            self._buf_count = 0
 
     def checkout(self) -> tuple[int, dict[str, torch.Tensor]]:
         """Worker pulls current master weights & round index."""
@@ -188,17 +252,33 @@ class AsyncServerAggregator:
         ortho_list: list[float] = []
         scale_list: list[float] = []
 
+        clean_map: dict[str, torch.Tensor] = {}
         for k, d_raw in delta.items():
             if k not in self.master:
                 continue
             d_cpu = d_raw.detach().float().cpu()
             drift = self.master[k] - base_snap[k]
 
+            # Optional Stale-Bomb Norm Clipping (caps oversized θ_0 cold-start deltas against fresh EMA norm!)
+            d_norm = float(d_cpu.norm().item())
+            if self.cfg.clip_stale_norm and d_norm > self.cfg.eps:
+                if lag <= 2 or k not in self._ema_norm:
+                    prev = self._ema_norm.get(k, d_norm)
+                    self._ema_norm[k] = 0.7 * prev + 0.3 * d_norm
+                else:
+                    cap = self.cfg.stale_norm_mult * self._ema_norm[k]
+                    if d_norm > cap:
+                        d_cpu = d_cpu * (cap / (d_norm + self.cfg.eps))
+
+            # Optional Router-Lag Shield: steeper half-life for router keys/biases!
+            eff_cfg = self.cfg
+            if self.cfg.router_half_steps is not None and "router." in k:
+                eff_cfg = StalenessConfig(**{**self.cfg.__dict__, "half_steps": self.cfg.router_half_steps})
+
             if per_expert_axis0 and d_cpu.ndim >= 2 and d_cpu.shape[0] > 1:
-                # Project independently per expert slice along dim 0!
                 slices = []
                 for e in range(d_cpu.shape[0]):
-                    c_e, diag = project_stale_delta(d_cpu[e], drift[e], lag, self.cfg)
+                    c_e, diag = project_stale_delta(d_cpu[e], drift[e], lag, eff_cfg)
                     slices.append(c_e)
                     if d_cpu[e].norm().item() > 1e-8:
                         cos_list.append(diag["cos"])
@@ -206,18 +286,28 @@ class AsyncServerAggregator:
                         scale_list.append(diag["eff_scale"])
                 clean = torch.stack(slices, dim=0)
             else:
-                clean, diag = project_stale_delta(d_cpu, drift, lag, self.cfg)
+                clean, diag = project_stale_delta(d_cpu, drift, lag, eff_cfg)
                 cos_list.append(diag["cos"])
                 ortho_list.append(diag["ortho_frac"])
                 scale_list.append(diag["eff_scale"])
 
-            if self.cfg.method == "ortho_nesterov" or self.cfg.use_outer_nesterov:
-                beta = self.cfg.nesterov_beta
-                self.velocity[k].mul_(beta).add_(clean)
-                update = clean + beta * self.velocity[k]
-                self.master[k].add_(update, alpha=self.cfg.outer_lr)
-            else:
-                self.master[k].add_(clean, alpha=self.cfg.outer_lr)
+            clean_map[k] = clean
+
+        buf_sz = max(1, int(self.cfg.buffer_size))
+        if buf_sz == 1:
+            self._apply_outer_step(clean_map)
+        else:
+            for k, c in clean_map.items():
+                self._buf_accum[k].add_(c)
+            self._buf_count += 1
+            if self._buf_count >= buf_sz:
+                # FedBuff averages buffered deltas and scales by sqrt(buf_sz) to preserve effective progress!
+                scale_b = 1.0 / math.sqrt(float(self._buf_count))
+                avg_map = {k: v * scale_b for k, v in self._buf_accum.items()}
+                self._apply_outer_step(avg_map)
+                for v in self._buf_accum.values():
+                    v.zero_()
+                self._buf_count = 0
 
         self.step += 1
         self.history[self.step] = _clone_state_fp32(self.master)
