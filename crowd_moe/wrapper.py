@@ -70,6 +70,11 @@ class CrowdV17DeltaMoE(nn.Module):
     def set_engram_cpu_offload(self, enabled: bool) -> None:
         self.anchor.set_engram_cpu_offload(enabled)
 
+    def set_collect_stats(self, enabled: bool) -> None:
+        """Disable routing telemetry during fast `T=1` inference to eliminate GPU->CPU syncs."""
+        for bank in self.delta_banks.values():
+            bank.collect_stats = bool(enabled)
+
     def step_load_balance(self) -> None:
         """Applies DeepSeek-V3 bias load-balancing updates across all router banks after `opt.step()`."""
         for bank in self.delta_banks.values():

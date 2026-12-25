@@ -89,5 +89,18 @@ Passing `--gpu-lock-dir /home/drluc/seneca-v17-falcon` acquires the exact same P
 
 ---
 
+## Verified 1B Crowd-v1.7 Benchmark Results (AMD Radeon AI PRO R9700, BF16)
+
+Measured on the live 1B `Crowd-v1.7` checkpoint (`model_bf16.safetensors` + `engram_bf16.safetensors`) using held-out 65k-BPE shards (`Code`, `German`, `General`, `Cross-Domain`):
+
+| Benchmark | Hardware / Mode | Throughput | Peak VRAM (Alloc / Res) | Key Quality Result |
+| :--- | :--- | :---: | :---: | :--- |
+| **1B Option A Probe (`d=512`, `66.1 MB`)** | `seq=2048, bs=1`, CPU Engram + Grad Ckpt | **`5,004 tok/s`** | **`3.12 GB` / `3.72 GB`** | `step0_max_diff = 0.0` (fits 6–8 GB GPUs) |
+| **1B Phase-2 Hybrid (`64` of `1024× d=64`, Top-16)** | `seq=2048, bs=1`, Fused 3-GEMM | **`4,095 tok/s`** (`9.33×` vs loop) | **`4.42 GB` / `5.27 GB`** | `5.26B` total model, fits 6–8 GB GPUs |
+| **1B Option A Zero-Coord Merge (`3.93M` tok/exp)** | Code + German (`66 MB` each), **0 retrain** | `~6,400 tok/s` | `3.1–4.5 GB` | **Code `15.56→14.73`** (`99.3%` hit), **DE `258.1→183.6`** (`98.9%` hit), **Cross `109.9→99.8`**, **General `95.1→95.5`** |
+| **1B Phase-2 Overlapping Subsets (`112× d=64`, 25% overlap)** | Worker A `0..63`, Worker B `48..111`, DiLoCo bridge avg | `~4,500 tok/s` | `4.4–5.3 GB` | **`~1.5×` faster convergence** (`14.74` / `184.0` at `2.62M` tok), **`<1.2%`** foreign leakage unmasked, **General `95.17`** |
+
+---
+
 ## License
 Apache 2.0

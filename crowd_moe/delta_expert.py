@@ -99,6 +99,7 @@ class DeltaExpertBank(nn.Module):
         )
 
         self.reset_parameters()
+        self.collect_stats: bool = True
         self._last_stats: dict[str, Any] = {}
 
     def reset_parameters(self) -> None:
@@ -229,6 +230,7 @@ class DeltaExpertBank(nn.Module):
             h_flat,
             domain_targets=dom_flat,
             single_expert_gate_mode=self.cfg.single_expert_gate_mode,
+            collect_stats=self.collect_stats,
         )
 
         slot = self._alpha_slot(loop_idx)
@@ -266,14 +268,15 @@ class DeltaExpertBank(nn.Module):
                 topk_w = topk_w * tok_keep
             delta_flat = self._run_multi_expert_vectorized(h_flat, topk_idx, topk_w, alpha_vec)
 
-        with torch.no_grad():
-            self._last_stats = {
-                "active_fraction": rout.active_fraction,
-                "null_fraction": rout.null_fraction,
-                "layer_dropped": layer_dropped,
-                "mean_abs_tanh_alpha": float(alpha_vec.abs().mean().item()),
-                "per_expert_load": [float(v) for v in rout.per_expert_load.cpu().tolist()],
-            }
+        if self.collect_stats:
+            with torch.no_grad():
+                self._last_stats = {
+                    "active_fraction": rout.active_fraction,
+                    "null_fraction": rout.null_fraction,
+                    "layer_dropped": layer_dropped,
+                    "mean_abs_tanh_alpha": float(alpha_vec.abs().mean().item()),
+                    "per_expert_load": [float(v) for v in rout.per_expert_load.cpu().tolist()],
+                }
 
         return delta_flat.view(b, t, d), rout.aux_loss
 

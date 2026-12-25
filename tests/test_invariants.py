@@ -356,13 +356,25 @@ def test_9_phase2_affinity_subset_and_overlapping_diloco_avg():
         w.train()
         opt = torch.optim.AdamW(w.get_expert_optimizer_groups(weight_lr=1e-3, gate_lr=5e-3, router_lr=5e-3))
         x = torch.randint(4, cfg.vocab_size, (4, 24))
+        dom_t = torch.tensor([1.0, 1.0, 1.0, 0.0])  # Exercise balanced Top-k positive & hard-negative replay BCE
         for _ in range(5):
             opt.zero_grad(set_to_none=True)
-            out = w(x, labels=x, return_logits=False, router_loss_weight=0.2)
+            out = w(x, labels=x, return_logits=False, domain_targets=dom_t, router_loss_weight=0.2)
             assert out.router_aux_loss is not None
             out.loss.backward()
             opt.step()
             w.step_load_balance()
+
+    # Verify zero-sync `set_collect_stats(False)` produces exact identical eval logits
+    worker_a.eval()
+    x_ev = torch.randint(4, cfg.vocab_size, (1, 8))
+    with torch.no_grad():
+        worker_a.set_collect_stats(True)
+        l_on = worker_a(x_ev).logits
+        worker_a.set_collect_stats(False)
+        l_off = worker_a(x_ev).logits
+        worker_a.set_collect_stats(True)
+    assert (l_on - l_off).abs().max().item() == 0.0, "set_collect_stats(False) changed logits!"
 
     first_bank_a = next(iter(worker_a.delta_banks.values()))
     assert first_bank_a.router.load_bias.abs().sum().item() > 0.0, "DeepSeek bias balance did not update!"

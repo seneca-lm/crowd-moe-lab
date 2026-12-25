@@ -103,6 +103,7 @@ class CosineSigmoidRouter(nn.Module):
         domain_targets: torch.Tensor | None = None,
         single_expert_gate_mode: str = "router",
         update_load_bias: bool = True,
+        collect_stats: bool = True,
     ) -> RoutingOutput:
         """Routes flattened normalized tokens `[N, D]` to local experts `[0..M-1]`."""
         n_tok = h_flat.shape[0]
@@ -138,8 +139,12 @@ class CosineSigmoidRouter(nn.Module):
                         F.binary_cross_entropy_with_logits(topk_logits[pos_mask], torch.ones_like(topk_logits[pos_mask]))
                     )
                 if neg_mask.any():
+                    # Suppress ONLY the top-k highest-scoring local logits (hard negatives) on replay
+                    # tokens so positive (80% * k) vs negative (20% * k) pulls stay balanced without
+                    # causing downward bias collapse on large M=64..128 subsets!
+                    neg_topk = torch.topk(logits[neg_mask], k=k_sup, dim=-1).values
                     sub_losses.append(
-                        F.binary_cross_entropy_with_logits(logits[neg_mask], torch.zeros_like(logits[neg_mask]))
+                        F.binary_cross_entropy_with_logits(neg_topk, torch.zeros_like(neg_topk))
                     )
                 if sub_losses:
                     aux_losses.append(torch.stack(sub_losses).mean())
@@ -191,24 +196,32 @@ class CosineSigmoidRouter(nn.Module):
             if self.renormalize_topk and k_eff > 1:
                 topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp_min(1e-6)
 
-        # 4. Compute routing telemetry & update DeepSeek-V3 bias load balance
-        with torch.no_grad():
-            active_mask = topk_w > 0.0  # [N, K]
-            tok_active = active_mask.any(dim=-1)
-            active_frac = float(tok_active.float().mean().item()) if n_tok > 0 else 0.0
-            null_frac = 1.0 - active_frac
+        # 4. Compute routing telemetry & accumulate DeepSeek-V3 bias load balance (zero-sync when collect_stats=False)
+        need_load = self.training and update_load_bias and self.num_local_experts > 1 and self.balance_gamma > 0.0
+        active_frac = 0.0
+        null_frac = 0.0
+        per_expert_load: torch.Tensor | None = None
+        if collect_stats or need_load:
+            with torch.no_grad():
+                active_mask = topk_w > 0.0  # [N, K]
+                counts = torch.zeros(self.num_local_experts, device=h_flat.device, dtype=torch.float32)
+                if n_tok > 0:
+                    counts.scatter_add_(0, topk_idx.reshape(-1), active_mask.float().reshape(-1))
+                    per_expert_load = counts / float(n_tok)
+                else:
+                    per_expert_load = counts
 
-            counts = torch.zeros(self.num_local_experts, device=h_flat.device, dtype=torch.float32)
-            if n_tok > 0:
-                counts.scatter_add_(0, topk_idx.reshape(-1), active_mask.float().reshape(-1))
-                per_expert_load = counts / float(n_tok)
-            else:
-                per_expert_load = counts
+                if collect_stats:
+                    tok_active = active_mask.any(dim=-1)
+                    active_frac = float(tok_active.float().mean().item()) if n_tok > 0 else 0.0
+                    null_frac = 1.0 - active_frac
 
-            if self.training and update_load_bias and self.num_local_experts > 1 and self.balance_gamma > 0.0:
-                # Record load stats without mutating `load_bias` mid-forward (preserves grad-checkpoint determinism!)
-                self._accum_load.add_(per_expert_load)
-                self._accum_steps += 1
+                if need_load:
+                    # Record load stats without mutating `load_bias` mid-forward (preserves grad-checkpoint determinism!)
+                    self._accum_load.add_(per_expert_load)
+                    self._accum_steps += 1
+        else:
+            per_expert_load = torch.empty(0, device=h_flat.device, dtype=torch.float32)
 
         aux_loss = torch.stack(aux_losses).sum() if aux_losses else None
         return RoutingOutput(
