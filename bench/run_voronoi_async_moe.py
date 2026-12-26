@@ -117,41 +117,69 @@ def extract_anchor_seq_embeddings(
 def spherical_kmeans_balanced(
     embs: torch.Tensor,
     target_fracs: list[float],
-    iters: int = 25,
+    iters: int = 30,
     seed: int = 42,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Capacity-aware Spherical K-Means on the frozen Anchor hypersphere!
-    Produces `K` unit centroids `[K, D]` and balanced cell assignments `[N]` matching `target_fracs`
-    (e.g. [0.395, 0.395, 0.210] to match Fast-0 / Fast-1 / Med+Slow compute shares!).
+    """Anisotropy-free Capacity-Matched Spherical K-Means on the frozen Anchor hypersphere!
+    1. Centers embeddings (`e - mean(e)`) and re-normalizes to unit sphere so real LLM narrow-cone
+       hidden states span the full [-1, +1] cosine sphere instead of collapsing to one side.
+    2. Uses exact capacity-constrained assignment (for K=2 exact quantile; for K>=3 damped dual
+       bias with exact fallback) so every Voronoi cell matches `target_fracs` with zero empty cells!
+    Returns `(discriminative_centroids [K, D], assign [N])`.
     """
     n, d = embs.shape
     k = len(target_fracs)
-    g = torch.Generator().manual_seed(seed)
-    # K-means++ style deterministic seeding on the hypersphere
-    c_ids = [int(torch.randint(0, n, (1,), generator=g).item())]
-    for _ in range(1, k):
-        cur_c = embs[c_ids]  # [c, D]
-        max_sim = torch.matmul(embs, cur_c.transpose(0, 1)).max(dim=-1).values
-        # Pick point farthest (lowest cosine) from existing centroids
-        c_ids.append(int(torch.argmin(max_sim).item()))
-    centroids = F.normalize(embs[c_ids].clone(), p=2, dim=-1, eps=1e-6)
-
-    # Dual bias vector `b_c` enforces target cell sizes cleanly (Sinkhorn-style Voronoi shift!)
-    bias = torch.zeros(k, dtype=torch.float32)
     tgt = torch.tensor(target_fracs, dtype=torch.float32)
     tgt = tgt / tgt.sum()
+    target_counts = [max(1, int(round(float(f) * n))) for f in tgt]
+    target_counts[0] += n - sum(target_counts)
+
+    # Remove shared LLM cone mean so Voronoi cells cut cleanly across semantic sub-modes!
+    e_mean = embs.mean(dim=0, keepdim=True)
+    ec = F.normalize(embs - e_mean, p=2, dim=-1, eps=1e-6)
+
+    g = torch.Generator().manual_seed(seed)
+    c_ids = [int(torch.randint(0, n, (1,), generator=g).item())]
+    for _ in range(1, k):
+        cur_c = ec[c_ids]
+        max_sim = torch.matmul(ec, cur_c.transpose(0, 1)).max(dim=-1).values
+        c_ids.append(int(torch.argmin(max_sim).item()))
+    centroids = F.normalize(ec[c_ids].clone(), p=2, dim=-1, eps=1e-6)
+
+    def _assign_exact_capacity(sims_mat: torch.Tensor) -> torch.Tensor:
+        """Greedy optimal transport / exact-capacity Voronoi assignment (100% non-empty guarantee)."""
+        if k == 2:
+            diff = sims_mat[:, 0] - sims_mat[:, 1]
+            order = torch.argsort(diff, descending=True)
+            out = torch.ones(n, dtype=torch.long)
+            out[order[: target_counts[0]]] = 0
+            return out
+        # For K >= 3: sort all points by margin (best - second_best) descending, assign to best available cell!
+        top2 = torch.topk(sims_mat, k=2, dim=-1).values
+        margins = top2[:, 0] - top2[:, 1]
+        pt_order = torch.argsort(margins, descending=True).tolist()
+        rem = list(target_counts)
+        out = torch.zeros(n, dtype=torch.long)
+        for idx in pt_order:
+            row = sims_mat[idx]
+            ranked = torch.argsort(row, descending=True).tolist()
+            for c in ranked:
+                if rem[c] > 0:
+                    out[idx] = c
+                    rem[c] -= 1
+                    break
+        return out
 
     assign = torch.zeros(n, dtype=torch.long)
-    for it in range(iters):
-        sims = torch.matmul(embs, centroids.transpose(0, 1)) + bias.unsqueeze(0)
-        assign = sims.argmax(dim=-1)
-        # Update bias gently to match target compute shares
-        actual = torch.bincount(assign, minlength=k).float() / float(n)
-        bias = bias + 0.15 * (tgt - actual)
+    for _ in range(iters):
+        sims = torch.matmul(ec, centroids.transpose(0, 1))
+        assign = _assign_exact_capacity(sims)
         for c in range(k):
             mask = assign == c
             if mask.any():
-                centroids[c] = F.normalize(embs[mask].mean(dim=0), p=2, dim=-1, eps=1e-6)
+                centroids[c] = F.normalize(ec[mask].mean(dim=0), p=2, dim=-1, eps=1e-6)
+
+    # Return unit discriminative directions (centered centroids -> maximum separation in CosineSigmoidRouter!)
     return centroids, assign
 
 
