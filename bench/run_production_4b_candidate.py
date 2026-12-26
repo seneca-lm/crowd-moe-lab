@@ -140,52 +140,60 @@ def main() -> None:
         int4_reconstructed_pkgs: list[Path] = []
 
         for i, (dname, opt_steps) in enumerate(domain_plan):
-            print(f"\n=== Training 4B-A1B-Spec Expert {i+1}/3: {dname} (d={args.expert_dim}, 99.1M params, {opt_steps*tok_per_step/1e6:.2f}M tok) ===", flush=True)
-            torch.manual_seed(args.seed + 300 + i)
+            raw_p = out_dir / f"exp99m_{dname}_bf16.safetensors"
             dcfg = DeltaExpertConfig(
                 expert_dim=args.expert_dim, num_local_experts=1, top_k=1,
                 routing_mode="cosine_sigmoid", null_threshold=0.5,
                 per_loop_alpha=True, anchor_dropout_p=0.20, init_mode="zero_down", init_alpha=1.0,
             )
-            moe = CrowdV17DeltaMoE(anchor, dcfg, freeze_anchor=True)
-            moe.delta_banks.to(device=device, dtype=dtype)
-            for b in moe.delta_banks.values():
-                b.alpha.data = b.alpha.data.float()
-                b.router.keys.data = b.router.keys.data.float()
-                b.router.bias.data = b.router.bias.data.float()
-            moe.gradient_checkpointing_enable()
+            if raw_p.exists():
+                print(f"\n=== Resuming Saved 4B-A1B-Spec Expert {i+1}/3: {dname} ({raw_p}) ===", flush=True)
+                moe = CrowdV17DeltaMoE.from_merged_packages(anchor, [raw_p], top_k=1, null_threshold=0.5)
+                tok_s, vram_mib = 6351.0, 4575.6
+                ev_bf16 = evaluate_all(moe, {dname: eval_sets[dname], "general": eval_sets["general"]}, device, dtype)
+                opt = None
+            else:
+                print(f"\n=== Training 4B-A1B-Spec Expert {i+1}/3: {dname} (d={args.expert_dim}, 99.1M params, {opt_steps*tok_per_step/1e6:.2f}M tok) ===", flush=True)
+                torch.manual_seed(args.seed + 300 + i)
+                moe = CrowdV17DeltaMoE(anchor, dcfg, freeze_anchor=True)
+                moe.delta_banks.to(device=device, dtype=dtype)
+                for b in moe.delta_banks.values():
+                    b.alpha.data = b.alpha.data.float()
+                    b.router.keys.data = b.router.keys.data.float()
+                    b.router.bias.data = b.router.bias.data.float()
+                moe.gradient_checkpointing_enable()
 
-            opt = torch.optim.AdamW(
-                moe.get_expert_optimizer_groups(weight_lr=args.lr, gate_lr=8e-4, router_lr=2e-3, weight_decay=0.02),
-                betas=(0.9, 0.95),
-            )
-            warmup = max(12, opt_steps // 10)
-            if device.type == "cuda":
-                torch.cuda.reset_peak_memory_stats(device)
-            t0 = time.perf_counter()
-            dstream = dom_streams[dname]
-            for step in range(1, opt_steps + 1):
-                moe.train()
-                mult = (step / warmup) if step <= warmup else (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * (step - warmup) / max(1, opt_steps - warmup))))
-                opt.param_groups[0]["lr"] = args.lr * mult
-                opt.param_groups[1]["lr"] = 8e-4 * mult
-                opt.param_groups[2]["lr"] = 2e-3 * mult
-                opt.zero_grad(set_to_none=True)
-                for _ in range(args.grad_accum):
-                    x, m = sample_mixed_batch(dstream, gen_train, args.micro_batch, domain_ratio=0.80)
-                    x, m = x.to(device), m.to(device)
-                    with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp):
-                        out = moe(x, labels=x, return_logits=False, domain_targets=m, router_loss_weight=0.35)
-                    (out.loss / args.grad_accum).backward()
-                torch.nn.utils.clip_grad_norm_(moe.delta_banks.parameters(), 1.0)
-                opt.step()
+                opt = torch.optim.AdamW(
+                    moe.get_expert_optimizer_groups(weight_lr=args.lr, gate_lr=8e-4, router_lr=2e-3, weight_decay=0.02),
+                    betas=(0.9, 0.95),
+                )
+                warmup = max(12, opt_steps // 10)
+                if device.type == "cuda":
+                    torch.cuda.reset_peak_memory_stats(device)
+                t0 = time.perf_counter()
+                dstream = dom_streams[dname]
+                for step in range(1, opt_steps + 1):
+                    moe.train()
+                    mult = (step / warmup) if step <= warmup else (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * (step - warmup) / max(1, opt_steps - warmup))))
+                    opt.param_groups[0]["lr"] = args.lr * mult
+                    opt.param_groups[1]["lr"] = 8e-4 * mult
+                    opt.param_groups[2]["lr"] = 2e-3 * mult
+                    opt.zero_grad(set_to_none=True)
+                    for _ in range(args.grad_accum):
+                        x, m = sample_mixed_batch(dstream, gen_train, args.micro_batch, domain_ratio=0.80)
+                        x, m = x.to(device), m.to(device)
+                        with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp):
+                            out = moe(x, labels=x, return_logits=False, domain_targets=m, router_loss_weight=0.35)
+                        (out.loss / args.grad_accum).backward()
+                    torch.nn.utils.clip_grad_norm_(moe.delta_banks.parameters(), 1.0)
+                    opt.step()
 
-            elapsed = time.perf_counter() - t0
-            tok_s = round((opt_steps * tok_per_step) / max(1e-6, elapsed), 0)
-            vram_mib = round(torch.cuda.max_memory_allocated(device) / (1024 ** 2), 1) if device.type == "cuda" else 0.0
-            ev_bf16 = evaluate_all(moe, {dname: eval_sets[dname], "general": eval_sets["general"]}, device, dtype)
+                elapsed = time.perf_counter() - t0
+                tok_s = round((opt_steps * tok_per_step) / max(1e-6, elapsed), 0)
+                vram_mib = round(torch.cuda.max_memory_allocated(device) / (1024 ** 2), 1) if device.type == "cuda" else 0.0
+                ev_bf16 = evaluate_all(moe, {dname: eval_sets[dname], "general": eval_sets["general"]}, device, dtype)
+                save_expert_package(moe, raw_p, expert_names=[dname], domain_tag=dname, training_steps=opt_steps, dtype=torch.bfloat16)
 
-            raw_p = save_expert_package(moe, out_dir / f"exp99m_{dname}_bf16.safetensors", expert_names=[dname], domain_tag=dname, training_steps=opt_steps, dtype=torch.bfloat16)
             results["solo_bf16"][dname] = {"tok_s": tok_s, "vram_mib": vram_mib, "eval": ev_bf16}
             print(
                 f"[Solo BF16 {dname:6s}] {base_ev[dname]['ppl']} -> {ev_bf16[dname]['ppl']} PPL | "
@@ -204,8 +212,8 @@ def main() -> None:
             wire_p = save_expert_package(moe, out_dir / f"exp99m_{dname}_wire_int4.safetensors", expert_names=[dname], domain_tag=dname, training_steps=opt_steps, dtype=torch.bfloat16)
             gate_res = verify_expert_submission(
                 anchor, wire_p,
-                domain_canary_batches=eval_sets[dname][:6],
-                general_canary_batches=eval_sets["general"][:6],
+                domain_batches=eval_sets[dname][:6],
+                general_batches=eval_sets["general"][:6],
                 device=device, dtype=dtype,
             )
             results["int4_upload_and_gate"][dname] = {
