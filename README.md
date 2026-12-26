@@ -1,106 +1,81 @@
 # Crowd-MoE Lab (`seneca-lm/crowd-moe-lab`)
 
-**Asynchronous Plug-and-Play & Affinity-Subset Mixture-of-Experts on top of [Crowd-v1.7](https://huggingface.co/CrowdGPT/Crowd-v1.7).**
+**SOTA Decentralized Asynchronous Plug-and-Play & Affinity-Subset Mixture-of-Experts on top of [Crowd-v1.7](https://huggingface.co/CrowdGPT/Crowd-v1.7).**
 
-Designed as a lightweight, zero-bloat research & cross-GPU lab (`torch` + `safetensors` only — no `transformers` required at runtime) to validate decentralized asynchronous MoE training before integrating into **CrowdGPT** and **SENECA Lab**.
+Zero-bloat PyTorch research & cross-GPU verification lab (`torch` + `safetensors` only — no `transformers` required at runtime) built to design, stress-test, and ship **`Crowd-v1.7 (1B) → 4B-A1B`** community-trained MoE models for **CrowdGPT** and **SENECA Lab**.
 
----
-
-## Core Architecture
-
-### Phase 1: Shared-Anchor + Async Plug-and-Play Delta Experts (*Option A*)
-- **Frozen Crowd-v1.7 Anchor (`1.01B`):** Keeps Embeddings, Entry (`6× GQA` + `v0` Value Residual + `350M` CPU-offloadable Engram), Attention/DeltaNet, and dense Anchor MLPs **100% frozen**.
-  - Locks the residual stream coordinate system (`d=1536`) so asynchronously trained experts never suffer representation drift.
-  - Preserves `CrowdV17Cache` (KV cache + O(1) Gated DeltaNet state + 2-token Engram history) with **zero changes**.
-- **Additive Delta Experts on Core (`8×2` looped) + Exit (`6`) = `14` physical blocks:**
-  $$x_{\text{out}} = x + \text{MLP}_{\text{anchor}}(h_2) + \sum_{i \in \text{Top-}k} g_i(h_2)\,\tanh(\alpha_{i,\text{loop}})\,\text{SwiGLU}_i(h_2)$$
-  - **Zero-Init `tanh(alpha)` (`alpha = 0.0`):** Exact Step-0 identity to Crowd-v1.7 (same active-init invariant as `CompactEngramTable.gate`) with bounded output scale.
-  - **Per-Loop Alpha:** Inside the 2× looped Core, `norm2` already applies `loop_film_mlp[lp]`; separate `alpha[lp]` slots give 16 effective Core expert layers for the size of 8.
-  - **Zero-Coordination Cosine-Sigmoid Router + Null-Gate:** Unit-normalized keys `r_i` trained contrastively on an **80% domain / 20% base replay** mix prevent masked-softmax logit drift and let trivial tokens stay Anchor-only (`0` extra FLOPs).
-  - **Stochastic Anchor Dropout (`p = 0.3`):** Randomly disables the delta branch per layer during isolated training (without `1/(1-p)` rescaling) so independently trained experts compose cleanly on cross-domain prompts.
-
-### Phase 2: Hybrid Frozen Anchor + Affinity-Subset Fine-Grained MoE
-Combines the Frozen Crowd-v1.7 Anchor with affinity-sharded ultra-fine-grained experts (e.g., **`1024` experts at `d_expert = 64`**, clients download only `64–128` local experts by data affinity):
-- **Global Router Matrix (`14 × 1024 × 1536` BF16 = ~44 MB):** Small enough for every client to hold locally for non-local key repulsion & global calibration while downloading only `64–128` expert MLPs.
-- **DeepSeek-V3 Bias Load Balancing:** Auxiliary-loss-free selection bias inside the local subset.
-- **Overlapping-ID Subset Averaging (`average_subset_packages`):** DiLoCo-averages overlapping expert IDs across contributors cleanly without collisions across unrelated domains.
+> **Full Research Report (Stages 1–6, 20+ Staleness Strategies, End-to-End 4B-A1B Spec):**  
+> Read [`REPORTS/SOTA_COMMUNITY_MOE_REPORT.md`](REPORTS/SOTA_COMMUNITY_MOE_REPORT.md)
 
 ---
 
-## Exact Parameter & Memory Breakdown on Crowd-v1.7 (`1.01B`)
+## Core Architecture & Verified SOTA Innovations
 
-| Configuration | Target Blocks | Size / Expert (BF16) | Total Model | Active Extra / Token | Client Train Download | Est. Train VRAM* |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Crowd-v1.7 Anchor** | — | — | `1.01B` | — | `2.02 GB` (once) | — |
-| **Phase 1: Option A (`d=512`, 16 exp, Top-2)** | `14` (8 Core + 6 Exit) | **`66.1 MB`** (`33.1M`) | `1.54B` | `+66.1M` (`+10.0%` core) | **`66 MB`** | **`~3.8–5.0 GB`** |
-| **Phase 2: Hybrid (`d=64`, 1024 exp, 64 local, Top-16)** | `14` (8 Core + 6 Exit) | **`8.3 MB`** (`4.15M`) | **`5.26B`** | `+66.4M` (`+10.05%` core) | **`528 MB`** | **`~5.5–6.5 GB`** |
-| **Phase 2: Hybrid (`d=64`, 1024 exp, 128 local, Top-32)** | `14` (8 Core + 6 Exit) | **`8.3 MB`** (`4.15M`) | **`5.26B`** | `+132.8M` (`+20.1%` core) | **`1.05 GB`** | **`~8–10 GB`** |
+1. **Frozen `Crowd-v1.7` Anchor (`1.01B`) + Additive SwiGLU Delta Experts (`14` physical Core + Exit blocks):**
+   - Locks the residual coordinate system (`d=1536`) and preserves `CrowdV17Cache` (KV + O(1) Gated DeltaNet + 350M CPU-offloadable Engram) **100% untouched**.
+   - **LoRA-Style `zero_down` Init (`down_proj = 0.0`, `scale = 2*tanh(0.5*alpha)` at `alpha=1.0`):** Exact `0.0` Step-0 bit-identity + immediate `O(1)` Step-0 gradient flow.
+   - **Per-Loop Alpha (`loop_film_mlp[lp]`):** 16 effective Core expert layers for the memory cost of 8.
+2. **Zero-Coordination Cosine-Sigmoid Router + Budget-Capped Top-k (`max_gate_sum`) + Null-Gate:**
+   - Unit-normalized router keys immune to masked-softmax logit drift; trivial tokens stay Anchor-only.
+   - **Budget-Capped Top-k (`max_gate_sum`):** 4-line fix that eliminates multi-expert residual overshoot with **zero retraining** (`-13.95` PPL on 5-domain Top-2, **`-65.89` PPL** on 208-expert Top-16!).
+   - **90-Second Class-Balanced Contrastive Calibration (`multi_label_pos_weight`):** Separates competing siblings (`code_python` vs `code_other`, `math` vs `science`) while preserving General English (`<= Anchor PPL`).
+3. **3-Path Zero-Sync Vectorized MoE Dispatcher (`crowd_moe/delta_expert.py`):**
+   - **Path A (`N <= 8` decode):** Batched `bmm` over Top-k active slices only + Null-Gate fast-skip.
+   - **Path B (`M * d_e <= 8192`):** Fused 3-GEMM Sparse-Masked SwiGLU (**`9.33×` faster training** on `64×d=64`: `439 → 4,095 tok/s`).
+   - **Path C (`M * d_e > 8192`, full `4B` prefill):** Chunked Unique-Active 3-GEMM (**`32.8×` faster prefill** on `720×d=64`: `51.1 → 1,675.6 tok/s`).
+4. **4× Bandwidth Compression & 4-Layer Byzantine Defense (`crowd_moe/compress.py`):**
+   - Blockwise **INT8 (`2.04×`, `+0.000/+0.010` PPL)** and packed **INT4 (`4.02×`, `49.3 MB` for a `99M` expert, `+0.00/+0.01` PPL on Code/Math!)**.
+   - **4-Layer Holdout-Canary Gate:** 100% rejection of `sign_flip`, `gaussian_noise`, `scale_10x`, `general_hijack`, and small-shard overfitting.
+5. **Anti-Staleness & Decentralized Fleet Suite (`crowd_moe/staleness.py`):**
+   - Implements `exp_damp`, `dc_asgd`, `neuron_cos_gate`, `ortho_stale`, `outer_adamw`, `FedBuff`, `Router-Lag Shield`, `Warm-Fork LMC Soup`, `Adaptive-H Cohort DiLoCo`, and `Anchor-Hypersphere Voronoi Sharding`.
 
-*\*With frozen BF16 anchor, CPU-offloaded Engram (`--engram-cpu-offload`), and `--grad-ckpt`.*
+---
+
+## Verified `4.00B-A1B` Production Blueprints (Live AMD Radeon AI PRO R9700, BF16)
+
+| Blueprint | Total / Active Params | Client Upload (BF16 / **INT4**) | Full 4B Infer VRAM | Client Train VRAM | Prefill / Decode (`T=1`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **1B Dense Anchor (`Crowd-v1.7`)** | `1.011B / 1.011B` | — | `2.02 GiB` | — | `4,481` / `20.5 tok/s` |
+| **Phase 1 Coarse: `30 × d=1536` (Top-2)** | **`3.984B / 1.209B`** | `198 MB` / **`49.3 MB`** (`1` exp) | `7.94 GiB` | **`4.47 GiB`** (`6,350 tok/s`) | `1,329` / `14.1–14.9 tok/s` |
+| **Hybrid Mid: `90 × d=512` (Top-2)** | **`3.986B / 1.077B`** | `529 MB` / `148 MB` (`8` exp) | `7.95 GiB` | `~4.3 GiB` | `1,449` / `14.4–15.5 tok/s` |
+| **Phase 2 Fine: `720 × d=64` (Top-8)** | **`3.999B / 1.044B`** | `531 MB` / `149 MB` (`64` exp) | **`7.76 GiB`** | **`4.42 GiB`** (`4,500 tok/s`) | **`1,676`** / `14.2–15.3 tok/s` |
+
+---
+
+## Headline Verified 1B `Crowd-v1.7` Benchmark Results (Real 65k-BPE Held-Out Eval)
+
+| Experiment | Configuration | Key Measured Result |
+| :--- | :--- | :--- |
+| **Stage 6 Finale (`4B-A1B`-Spec End-to-End)** | `3 × d=1536 (99.1M)` (`Code/Math/German`), **INT4 Wire `49.3 MB` (`4.02×`)** → Byzantine Gate → **`+89s` Balanced Calib Top-2** | **German `258.1 → 168.38` (`-34.8%`, beats BF16 solo!)**, **Math `27.44 → 25.38` (`-7.5%`, beats solo!)**, **Code `15.56 → 14.57` (`99.0%` hit)**, **Cross `109.87 → 96.14` (`-13.7` PPL)**, General `95.12 → 95.94` |
+| **Stage 4 + 4B (5-Domain Competing Siblings)** | `code_python / code_other / math / science / german` (`d=512`), `max_gate_sum=1.0` + `96.6s` Calib | **7/7 beat Anchor**, **4/5 beat solo oracle** (`py 16.48`, `math 31.72`, `sci 69.44`, `de 215.40`), **General `86.61 < Anchor 86.65`** |
+| **Stage 5 (4-Cluster `208`-Expert `1.87B` Phase-2)** | `4 × 64` overlapping `d=64` clusters (`25%` bridge overlap), Gate-Filtered `176`-expert unmask | **`code 15.58`**, **`math 28.46` (`-1.07` < solo!)**, **`german 187.34` (`-28.9%`)**, **`cross 99.49`**; Budget-Capped `Top-16` saved **`-65.9` PPL** |
+| **Stage 3 (Width Sweep + Byzantine + INT4)** | `d=512 / 1024 / 1536` (`2.62M` DE tok) + 4 attacks | `199.2 → 185.5 → 178.2` PPL (`+487 MiB` VRAM, 0 speed drop); **4/4 attacks rejected**, INT8 `+0.000/+0.010` PPL |
+| **Stages 2A–2G (20-Method Staleness Lab)** | `1×/4×/12×` 6-GPU fleet (`max_lag=31`, CRN `1.573M` tok) | **`fixed_h_full_mv_carry` `207.57`**, `dc_asgd_nesterov 207.62`, **`warm_fork LMC Soup` `208.93` (`max_lag=4`)** — **`-13.5` PPL ahead of `sync` at equal wall-clock (`T=20.35`)**; Disjoint MoE beats Shared-Async by **`3.5×` Code gain** at half active FLOPs |
 
 ---
 
 ## Quickstart
 
-### 1. Install
 ```bash
 pip install -e .
-```
 
-### 2. Run the 10-Point CPU Invariant & Smoke Suite (Zero GPU Required)
-```bash
+# 1. Run all 15 CPU invariant tests (0 GPU required)
 python tests/test_invariants.py
-```
-Verifies exact 1B parameter parity, Step-0 bit-identity (`max_diff == 0.0`), strict causality, `CrowdV17Cache` decode parity, frozen-anchor gradient isolation under gradient checkpointing, end-to-end 2-expert async training + Zero-Coord `.safetensors` merge, and Phase-2 overlapping subset averaging.
 
-### 3. Cross-GPU Hardware Probe (ROCm / CUDA / MPS / CPU)
-Ideal for testing new volunteer GPUs (VRAM peak, `tok/s`, Step-0 parity):
-```bash
-# Option A single expert on full 1B Crowd-v1.7 (fits 6–8 GB consumer GPUs!)
+# 2. Hardware probe (consumer 6-8 GB GPU check or full 4B-A1B blueprint probe)
 python -m bench.hw_probe --preset v17_1b --mode option_a_single --seq-len 2048 --engram-cpu-offload --grad-ckpt
+python -m bench.run_4b_a1b_probe --device cuda:0
 
-# Phase 2 Affinity-Subset (64 local d=64 experts)
-python -m bench.hw_probe --preset v17_1b --mode phase2_subset64 --seq-len 2048 --engram-cpu-offload --grad-ckpt
-```
-
-### 4. Phase-1 Async Expert Training & Zero-Coord Merge
-```bash
-# Train Expert A (e.g. GPU 0) & Expert B (e.g. GPU 1) completely independently!
-python -m bench.train_expert --preset mini_85m --domain-name code \
-  --domain-shard data/code.bin --replay-shard data/general.bin \
-  --expert-dim 128 --steps 500 --device cuda:0 \
-  --gpu-lock-dir /home/drluc/seneca-v17-falcon \
-  --out runs/expert_code.safetensors
-
-python -m bench.train_expert --preset mini_85m --domain-name math \
-  --domain-shard data/math.bin --replay-shard data/general.bin \
-  --expert-dim 128 --steps 500 --device cuda:1 \
-  --gpu-lock-dir /home/drluc/seneca-v17-falcon \
-  --out runs/expert_math.safetensors
-
-# Plug-and-Play Evaluate Merged MoE (ZERO retraining!)
-python -m bench.eval_moe --preset mini_85m \
-  --experts runs/expert_code.safetensors runs/expert_math.safetensors \
-  --eval-shards code=data/val_code.bin math=data/val_math.bin cross=data/val_cross.bin
+# 3. End-to-End 4B-A1B-spec (d=1536, 99M/expert) INT4 + Byzantine Gate + Calib Pipeline
+python -m bench.run_production_4b_candidate \
+  --anchor-model /path/to/model_bf16.safetensors \
+  --anchor-engram /path/to/engram_bf16.safetensors \
+  --data-dir runs/domains_65k_big --expert-dim 1536 \
+  --gpu-lock-dir /home/drluc/seneca-v17-falcon
 ```
 
 ### SENECA-LM GPU Lock Safety
-Passing `--gpu-lock-dir /home/drluc/seneca-v17-falcon` acquires the exact same POSIX `flock` (`gpu0.lock` / `gpu1.lock`) used by `seneca.coordinator.lab_replay_worker`, so lab runs wait politely and never collide with active SENECA cross-checks.
-
----
-
-## Verified 1B Crowd-v1.7 Benchmark Results (AMD Radeon AI PRO R9700, BF16)
-
-Measured on the live 1B `Crowd-v1.7` checkpoint (`model_bf16.safetensors` + `engram_bf16.safetensors`) using held-out 65k-BPE shards (`Code`, `German`, `General`, `Cross-Domain`):
-
-| Benchmark | Hardware / Mode | Throughput | Peak VRAM (Alloc / Res) | Key Quality Result |
-| :--- | :--- | :---: | :---: | :--- |
-| **1B Option A Probe (`d=512`, `66.1 MB`)** | `seq=2048, bs=1`, CPU Engram + Grad Ckpt | **`5,004 tok/s`** | **`3.12 GB` / `3.72 GB`** | `step0_max_diff = 0.0` (fits 6–8 GB GPUs) |
-| **1B Phase-2 Hybrid (`64` of `1024× d=64`, Top-16)** | `seq=2048, bs=1`, Fused 3-GEMM | **`4,095 tok/s`** (`9.33×` vs loop) | **`4.42 GB` / `5.27 GB`** | `5.26B` total model, fits 6–8 GB GPUs |
-| **1B Option A Zero-Coord Merge (`3.93M` tok/exp)** | Code + German (`66 MB` each), **0 retrain** | `~6,400 tok/s` | `3.1–4.5 GB` | **Code `15.56→14.73`** (`99.3%` hit), **DE `258.1→183.6`** (`98.9%` hit), **Cross `109.9→99.8`**, **General `95.1→95.5`** |
-| **1B Phase-2 Overlapping Subsets (`112× d=64`, 25% overlap)** | Worker A `0..63`, Worker B `48..111`, DiLoCo bridge avg | `~4,500 tok/s` | `4.4–5.3 GB` | **`~1.5×` faster convergence** (`14.74` / `184.0` at `2.62M` tok), **`<1.2%`** foreign leakage unmasked, **General `95.17`** |
-
----
+Every benchmark accepts `--gpu-lock-dir /home/drluc/seneca-v17-falcon`, acquiring the exact POSIX `flock` (`gpu0.lock` / `gpu1.lock`) used by `seneca.coordinator.lab_replay_worker` so lab experiments never collide with live SENECA verification runs.
 
 ## License
 Apache 2.0
