@@ -224,7 +224,7 @@ def main() -> None:
                 "gate_reasons": gate_res.reasons,
             }
             print(
-                f"[INT4 Wire {dname:6s}] {cinfo['raw_mb']} MB -> {cinfo['wire_zlib_mb']} MB ({cinfo['wire_ratio']}x) | "
+                f"[INT4 Wire {dname:6s}] {cinfo['orig_mb']} MB -> {cinfo['wire_zlib_mb']} MB ({cinfo['compression_ratio']}x) | "
                 f"PPL: {ev_bf16[dname]['ppl']} -> {ev_int4[dname]['ppl']} | Gate: {'ACCEPTED' if gate_res.accepted else 'REJECTED'}",
                 flush=True,
             )
