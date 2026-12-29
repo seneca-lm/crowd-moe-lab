@@ -555,7 +555,7 @@ def build_window_boundary_twin_episode(
       - Query B asks the `d_out` binding
     A query-blind reader CANNOT answer both!
     """
-    assert d_out > d_in + 8, "Boundary pair must not overlap!"
+    assert d_out >= d_in + 8, f"Boundary pair must not overlap (need d_out >= d_in + 8, got {d_in}, {d_out})!"
     delims = vocab.train_delims
     d_open, d_eq, d_end, q_open, q_eq = delims
     body_len = seq_len - 4
@@ -1130,9 +1130,13 @@ def compute_paired_bootstrap_table(arms: dict[str, Any]) -> dict[str, Any]:
                 tr0["L4096_K8_PRIMARY"]["per_ctx_nll"],
                 tr1["L4096_K8_PRIMARY"]["per_ctx_nll"],
             ),
-            "twin_510_vs_514_out_em_diff": paired_bootstrap_ci(
-                tr0["L1024_K8_twin_510_514"]["per_ctx_out_em"],
-                tr1["L1024_K8_twin_510_514"]["per_ctx_out_em"],
+            "twin_504_vs_514_out_em_diff": paired_bootstrap_ci(
+                tr0["L1024_K8_twin_504_514"]["per_ctx_out_em"],
+                tr1["L1024_K8_twin_504_514"]["per_ctx_out_em"],
+            ),
+            "twin_510_vs_520_in_em_diff": paired_bootstrap_ci(
+                tr0["L1024_K8_twin_510_520"]["per_ctx_em"],
+                tr1["L1024_K8_twin_510_520"]["per_ctx_em"],
             ),
             "L8192_K8_em_diff": paired_bootstrap_ci(
                 tr0["L8192_K8_EXTRAP"]["per_ctx_em"],
@@ -1209,11 +1213,14 @@ def main() -> None:
         "dev_8k_shuffled_neg": [build_exchangeable_episode(vocab, filler_val_mm, eval_rng, 256, 8, (60, 200), "shuffled_neg", False, "eval") for _ in range(args.eval_contexts)],
     }
     transfer_suite = {
-        # Exact window-boundary TWIN queries on the SAME body (`508/509/510/511` vs `512/514`!)
-        "L1024_K8_twin_508_512": [build_window_boundary_twin_episode(vocab, filler_val_mm, eval_rng, 1024, 8, 508, 512) for _ in range(args.eval_contexts)],
-        "L1024_K8_twin_509_512": [build_window_boundary_twin_episode(vocab, filler_val_mm, eval_rng, 1024, 8, 509, 512) for _ in range(args.eval_contexts)],
-        "L1024_K8_twin_510_514": [build_window_boundary_twin_episode(vocab, filler_val_mm, eval_rng, 1024, 8, 510, 514) for _ in range(args.eval_contexts)],
-        "L1024_K8_twin_511_514": [build_window_boundary_twin_episode(vocab, filler_val_mm, eval_rng, 1024, 8, 511, 514) for _ in range(args.eval_contexts)],
+        # Exact window-boundary TWIN queries on the SAME body (non-overlapping `d_out - d_in = 10`,
+        # covering EVERY critical edge point around W=512: 508, 509, 510, 511 inside vs 512, 514 outside!)
+        "L1024_K8_twin_508_518": [build_window_boundary_twin_episode(vocab, filler_val_mm, eval_rng, 1024, 8, 508, 518) for _ in range(args.eval_contexts)],
+        "L1024_K8_twin_509_519": [build_window_boundary_twin_episode(vocab, filler_val_mm, eval_rng, 1024, 8, 509, 519) for _ in range(args.eval_contexts)],
+        "L1024_K8_twin_510_520": [build_window_boundary_twin_episode(vocab, filler_val_mm, eval_rng, 1024, 8, 510, 520) for _ in range(args.eval_contexts)],
+        "L1024_K8_twin_511_521": [build_window_boundary_twin_episode(vocab, filler_val_mm, eval_rng, 1024, 8, 511, 521) for _ in range(args.eval_contexts)],
+        "L1024_K8_twin_502_512": [build_window_boundary_twin_episode(vocab, filler_val_mm, eval_rng, 1024, 8, 502, 512) for _ in range(args.eval_contexts)],
+        "L1024_K8_twin_504_514": [build_window_boundary_twin_episode(vocab, filler_val_mm, eval_rng, 1024, 8, 504, 514) for _ in range(args.eval_contexts)],
         # Broad exchangeable 1k transfer + capacity + overwrite + missing + swap + shuffled
         "L1024_K8_far_broad": [build_exchangeable_episode(vocab, filler_val_mm, eval_rng, 1024, 8, (600, 960), "standard", False, "eval") for _ in range(args.eval_contexts)],
         "L1024_K32_far_broad": [build_exchangeable_episode(vocab, filler_val_mm, eval_rng, 1024, 32, (600, 960), "standard", False, "eval") for _ in range(args.eval_contexts)],
@@ -1424,8 +1431,9 @@ def main() -> None:
                 c_str = f"{c_dnll:+.4f} (spec {c_spec:+.4f})" if (c_dnll is not None and c_spec is not None) else str(c_dnll)
                 print(
                     f"  -> TRANSFER [{arm_name}]: "
-                    f"twin(508/512)={transfer_res['L1024_K8_twin_508_512']['in_window_em_pct']}%/{transfer_res['L1024_K8_twin_508_512']['out_window_em_pct']}% "
-                    f"twin(510/514)={transfer_res['L1024_K8_twin_510_514']['in_window_em_pct']}%/{transfer_res['L1024_K8_twin_510_514']['out_window_em_pct']}% | "
+                    f"twin(508/518)={transfer_res['L1024_K8_twin_508_518']['in_window_em_pct']}%/{transfer_res['L1024_K8_twin_508_518']['out_window_em_pct']}% "
+                    f"twin(502/512)={transfer_res['L1024_K8_twin_502_512']['in_window_em_pct']}%/{transfer_res['L1024_K8_twin_502_512']['out_window_em_pct']}% "
+                    f"twin(504/514)={transfer_res['L1024_K8_twin_504_514']['in_window_em_pct']}%/{transfer_res['L1024_K8_twin_504_514']['out_window_em_pct']}% | "
                     f"PRIMARY(4k_K8)={transfer_res['L4096_K8_PRIMARY']['exact_match_pct']}% "
                     f"(ks={transfer_res['L4096_K8_PRIMARY']['key_switch_both_ok_pct']}%, NLL={transfer_res['L4096_K8_PRIMARY']['answer_nll']}) | "
                     f"8k={transfer_res['L8192_K8_EXTRAP']['exact_match_pct']}% | "

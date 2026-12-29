@@ -815,8 +815,9 @@ def test_18_arch_recall_no_shortcut_invariants() -> None:
     assert ep_sw["target_id"] != ep_sw["swap_target_id"]
     ep_sh = build_exchangeable_episode(vocab, filler, rng, 256, 8, (60, 200), "shuffled_neg", False, "eval")
     assert ep_sh["target_id"] != ep_sh["new_target_id"]
-    ep_tw = build_window_boundary_twin_episode(vocab, filler, rng, 1024, 8, 510, 514)
-    assert ep_tw["input_ids"][:-4] == ep_tw["alt_input_ids"][:-4] and ep_tw["target_id"] != ep_tw["alt_target_id"]
+    for d_in, d_out in ((508, 518), (509, 519), (510, 520), (511, 521), (502, 512), (504, 514)):
+        ep_tw = build_window_boundary_twin_episode(vocab, filler, rng, 1024, 8, d_in, d_out)
+        assert ep_tw["input_ids"][:-4] == ep_tw["alt_input_ids"][:-4] and ep_tw["target_id"] != ep_tw["alt_target_id"]
 
     # 3. Packed training batch: exact 16 targets/row & zero cross-episode repeated keys!
     bx, by = build_packed_train_batch(vocab, filler, rng, batch_size=3, seq_len=1024, ep_len=128)
