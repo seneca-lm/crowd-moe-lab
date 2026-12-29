@@ -645,7 +645,19 @@ def test_16_muon_normuon_and_outer_invariants():
     d2 = {"core_0.gate_proj": torch.randn(1, 16, 32) * 0.05}
     outer_muon_step(m2, v2, d2, outer_lr=0.75, beta=0.5, use_outer_muon=True, step_idx=2, warmup_rounds=4)
     assert (m2["core_0.gate_proj"] - 0.75 * d2["core_0.gate_proj"]).abs().max().item() < 1e-6, "Warmup did not bypass NS5!"
-    print(f"[PASS 16] NorMuon Linear-vs-Expert Transpose Parity ({diff_t:.2e}) & Outer-Muon Zero-Packet Guard OK")
+
+    # Verify norm-matched Outer-Momentum (no NS5) matches Outer-Muon (NS5) Frobenius step norm EXACTLY
+    m_ns = {"core_0.gate_proj": torch.zeros(1, 16, 32)}
+    v_ns = {"core_0.gate_proj": torch.zeros(1, 16, 32)}
+    m_mo = {"core_0.gate_proj": torch.zeros(1, 16, 32)}
+    v_mo = {"core_0.gate_proj": torch.zeros(1, 16, 32)}
+    d3 = {"core_0.gate_proj": torch.randn(1, 16, 32) * 0.05}
+    outer_muon_step(m_ns, v_ns, d3, outer_lr=0.75, beta=0.5, use_outer_muon=True, step_idx=6, warmup_rounds=4)
+    outer_muon_step(m_mo, v_mo, d3, outer_lr=0.75, beta=0.5, use_outer_muon=False, norm_match_momentum=True, step_idx=6, warmup_rounds=4)
+    target_norm = 0.75 * float(d3["core_0.gate_proj"][0].norm().item())
+    assert abs(float(m_ns["core_0.gate_proj"][0].norm().item()) - target_norm) < 1e-5
+    assert abs(float(m_mo["core_0.gate_proj"][0].norm().item()) - target_norm) < 1e-5
+    print(f"[PASS 16] NorMuon Transpose Parity ({diff_t:.2e}), Zero-Packet Guard & Norm-Matched Outer-Mom OK")
 
 
 def main() -> None:

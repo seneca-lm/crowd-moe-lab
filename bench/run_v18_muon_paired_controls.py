@@ -1,22 +1,35 @@
-"""Track 1A-Clean (Rigorous Paired Controls — Post-Astra `idea_001` Audit).
+"""Track 1A-Clean (Publication-Grade Paired Controls — Post-Astra #001 & #002 Audits).
 
-Eliminates ALL 5 confounds identified in the screening pass:
-  1. Grouped-AdamW Dense Control: uses identical `MuonHybridOptimizer(..., use_muon=False)` with
-     exact same `engram_lr=4e-3, wd=0.0`, decay exclusions, FP32 moments & warmup as Muon/NorMuon!
-  2. Paired Per-Event Dropout RNG: resets `torch.manual_seed(seed + 10000 + r_idx)` on every round
-     so Sync/Async and AdamW/Muon/NorMuon share identical Stochastic Anchor Dropout masks!
-  3. Clean Post-Load BF16 Base Subtraction: computes `delta = after_fp32 - post_load_fp32` (zero
-     BF16 round-trip transport noise!) and logs `zero_work_residual` diagnostic separately!
-  4. Exact Paired Fresh vs Delayed Twins for EVERY optimizer (fresh-state AND carried-state),
-     reporting exact `G = CE_delayed - CE_fresh`, `ΔG = G_Muon - G_Adam`, realized Step-1 & late
-     per-matrix update RMS, lag-bucketed cosine (`0-2 / 3-11 / >=12`), and actual wall-clock seconds
-     (charging NS5 overhead honestly!).
-  5. Explicit non-empty eval assertion + `--seed` support for multi-seed replication!
+Eliminates ALL confounds identified in screening + Astra #001/#002 audits:
+  1. Precision Purity: Trainable parameters stay in FP32 master precision with `torch.autocast(bf16)`
+     (eliminating BF16 sub-ULP rounding & decay-to-1.0 bias, matching Rust `GpuAdamW` semantics!).
+     Logs `precision_mode` explicitly and measures `unchanged_nonzero_grad_frac`.
+  2. Matched Shrinkage Product (`ηλ`): Sets `muon_wd = base_wd * (adam_lr / muon_lr)` so BOTH
+     AdamW and Muon/NorMuon apply identical per-step multiplicative shrinkage `1 - ηλ`.
+  3. Disposable Paired Step-1 & Steps 2–8 RMS Calibration Pilot (`wd=0.0`, cloned init, identical
+     batches/masks/clipping) + optional ±25% Sync LR Bracket on BOTH finalists so neither optimizer
+     is undertuned before delayed evaluation.
+  4. 3-Regime Causal Lag Decomposition:
+       - `sync`         : fresh checkout (`lag=0`), damping `1.0`
+       - `fresh_damped` : fresh checkout (`lag=0`), EXACT scheduled damping `0.5^(sched_lag / half_steps)`!
+       - `async`        : delayed checkout (`co = checkout_step`), damping `0.5^(lag / half_steps)`
+     Cleanly separates `G_step_size = CE_fresh_damped - CE_sync` from PURE stale-direction penalty
+     `G_direction = CE_async - CE_fresh_damped`!
+  5. True `cos(stale_packet, fresh_packet)` Replay Probes (outside `train_opt_s` timing!) at
+     stratified lag events (`0`, `1-2`, `3-11`, `>=12`) alongside separate `cos(stale, drift)`.
+  6. Norm-Matched Outer-Momentum (No NS5) vs Outer-Muon (NS5) vs Inner NorMuon + Outer-Muon:
+     both outer directions normalized to identical per-slice `||d||_F`, isolating pure NS5 geometry!
+  7. Scheduler Profiles: `stress_31` (`half_steps=12`, `max_lag=31`) AND `rust_v2_8` (`half_steps=3`,
+     `max_lag=8`, matching `crowdgpt-v2/crates/cg-proto/src/scheduler.rs`)!
+  8. Forced-Specialist Eval on 1B MoE (learned routing vs `null_threshold=-1e9`) separating routing
+     gains from expert-weight quality!
+  9. Pure `train_opt_s` wall-clock vs `total_wall_s`, unique run subdirectories, full effective config.
 """
 from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
+import heapq
 import json
 import math
 from pathlib import Path
@@ -36,6 +49,7 @@ from crowd_moe.muon import (
     MuonHybridOptimizer,
     build_muon_groups_for_dense,
     build_muon_groups_for_moe,
+    outer_muon_step,
 )
 from crowd_moe.staleness import StalenessConfig, project_stale_delta
 from bench.data import Uint16ShardStream, sample_mixed_batch
@@ -50,6 +64,8 @@ from bench.run_staleness_lab import (
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Track 1A-Clean: Strictly Paired Muon/NorMuon vs AdamW Controls.")
     p.add_argument("--part", choices=["1b_moe", "85m_dense"], required=True)
+    p.add_argument("--sched-profile", choices=["stress_31", "rust_v2_8"], default="stress_31")
+    p.add_argument("--precision", choices=["fp32_master", "bf16_inplace"], default="fp32_master")
     p.add_argument("--anchor-model", type=str, default="/home/drluc/.local/share/seneca-lab/full-4.3/model/model_bf16.safetensors")
     p.add_argument("--anchor-engram", type=str, default="/home/drluc/.local/share/seneca-lab/full-4.3/model/engram_bf16.safetensors")
     p.add_argument("--data-dir", type=str, default="runs/domains_65k_big")
@@ -65,13 +81,129 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--dense-adam-lr", type=float, default=8e-4)
     p.add_argument("--engram-lr", type=float, default=4e-3)
     p.add_argument("--outer-lr", type=float, default=0.75)
-    p.add_argument("--half-steps", type=float, default=12.0)
+    p.add_argument("--outer-beta", type=float, default=0.50)
+    p.add_argument("--outer-warmup", type=int, default=4)
+    p.add_argument("--half-steps", type=float, default=None, help="Overrides profile default (12.0 stress_31, 3.0 rust_v2_8)")
     p.add_argument("--m-decay", type=float, default=0.5)
+    p.add_argument("--match-shrinkage", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--run-lr-bracket", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--include-fresh-damped", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--include-outer-arms", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--arms-filter", type=str, default="", help="Optional comma-separated subset of arm names to run")
+    p.add_argument("--run-tag", type=str, default="", help="Unique run subdir tag (auto-generated if empty)")
     p.add_argument("--device", type=str, default="cuda:0")
     p.add_argument("--gpu-lock-dir", type=str, default="/home/drluc/seneca-v17-falcon")
     p.add_argument("--out-dir", type=str, default="runs/v18_track1a_paired_clean")
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
+
+
+def build_schedule_for_profile(profile: str, total_rounds: int, seed: int) -> tuple[list[dict[str, Any]], float]:
+    """Returns `(schedule_events, default_half_steps)` for `stress_31` or `rust_v2_8`."""
+    if profile == "stress_31":
+        return build_heterogeneous_schedule(total_rounds, seed=seed), 12.0
+
+    # `rust_v2_8`: mirrors `crowdgpt-v2/crates/cg-proto/src/scheduler.rs` (calibrated H, max_lag=8, half_life=3.0)
+    g = torch.Generator().manual_seed(seed + 505)
+    workers = [
+        (0, "fast", 1.0),
+        (1, "fast", 1.15),
+        (2, "med", 2.0),
+        (3, "med", 2.3),
+        (4, "slow", 3.5),
+        (5, "slow", 4.0),
+    ]
+    pq: list[tuple[float, int, str, float, int]] = []
+    for wid, tier, dur in workers:
+        jitter = 0.85 + 0.30 * float(torch.rand((), generator=g).item())
+        heapq.heappush(pq, (dur * jitter, wid, tier, dur, 0))
+
+    events: list[dict[str, Any]] = []
+    server_step = 0
+    while len(events) < total_rounds:
+        fin_t, wid, tier, base_dur, co_step = heapq.heappop(pq)
+        # Rust scheduler drops/clamps beyond max_lag=8 (calibrated workers check out within 8 steps)
+        eff_co = max(co_step, server_step - 8)
+        lag = server_step - eff_co
+        events.append({
+            "round": server_step,
+            "worker_id": wid,
+            "tier": tier,
+            "checkout_step": eff_co,
+            "lag": lag,
+            "sim_time": round(fin_t, 2),
+        })
+        server_step += 1
+        jitter = 0.85 + 0.30 * float(torch.rand((), generator=g).item())
+        heapq.heappush(pq, (fin_t + base_dur * jitter, wid, tier, base_dur, server_step))
+    return events, 3.0
+
+
+def _lag_histogram(schedule: list[dict[str, Any]]) -> dict[str, Any]:
+    lags = [int(ev["lag"]) for ev in schedule]
+    buckets = {"lag_0": 0, "lag_1_2": 0, "lag_3_11": 0, "lag_12p": 0}
+    for l in lags:
+        if l == 0:
+            buckets["lag_0"] += 1
+        elif l <= 2:
+            buckets["lag_1_2"] += 1
+        elif l <= 11:
+            buckets["lag_3_11"] += 1
+        else:
+            buckets["lag_12p"] += 1
+    return {
+        "max_lag": max(lags) if lags else 0,
+        "mean_lag": round(sum(lags) / max(1, len(lags)), 2),
+        "buckets": buckets,
+        "checkout_trace": [int(ev["checkout_step"]) for ev in schedule],
+    }
+
+
+def _select_replay_rounds(schedule: list[dict[str, Any]]) -> set[int]:
+    """Selects stratified probe rounds across lag buckets `0`, `1-2`, `3-11`, `>=12` (up to 2 each)."""
+    chosen: set[int] = set()
+    counts = {"0": 0, "1_2": 0, "3_11": 0, "12p": 0}
+    # Start after round 2 except lag 0 sanity at round 0
+    for r_idx, ev in enumerate(schedule):
+        lag = int(ev["lag"])
+        bk = "0" if lag == 0 else ("1_2" if lag <= 2 else ("3_11" if lag <= 11 else "12p"))
+        if bk == "0" and r_idx > 0 and counts[bk] < 2:
+            chosen.add(r_idx)
+            counts[bk] += 1
+        elif bk != "0" and r_idx >= 6 and counts[bk] < 2:
+            chosen.add(r_idx)
+            counts[bk] += 1
+    if schedule:
+        chosen.add(0)
+    return chosen
+
+
+def _is_proj_matrix_key(k: str, t: torch.Tensor) -> bool:
+    return t.ndim >= 2 and not any(s in k for s in ("router", "alpha", "norm", "embed", "lm_head", "engram", "mtp", "loop_film"))
+
+
+def _pooled_cos_and_ratio(a: dict[str, torch.Tensor], b: dict[str, torch.Tensor]) -> tuple[float, float, int]:
+    dot = 0.0
+    na2 = 0.0
+    nb2 = 0.0
+    n_active = 0
+    for k, ta in a.items():
+        if k not in b or not _is_proj_matrix_key(k, ta):
+            continue
+        fa = ta.float()
+        fb = b[k].float()
+        s_a = float(fa.pow(2).sum().item())
+        s_b = float(fb.pow(2).sum().item())
+        if s_a > 1e-16 and s_b > 1e-16:
+            dot += float((fa * fb).sum().item())
+            na2 += s_a
+            nb2 += s_b
+            n_active += 1
+    if na2 <= 1e-16 or nb2 <= 1e-16:
+        return 0.0, 0.0, n_active
+    cos = dot / (math.sqrt(na2) * math.sqrt(nb2))
+    ratio = math.sqrt(na2) / math.sqrt(nb2)
+    return round(cos, 5), round(ratio, 5), n_active
 
 
 def _save_opt_carry(opt: MuonHybridOptimizer, p_to_name: dict[torch.nn.Parameter, str], store: dict[str, dict[str, Any]]) -> None:
@@ -110,16 +242,79 @@ def _load_opt_carry(opt: MuonHybridOptimizer, p_to_name: dict[torch.nn.Parameter
 def _matrix_delta_rms(delta: dict[str, torch.Tensor]) -> float:
     vals = []
     for k, v in delta.items():
-        if v.ndim >= 2 and not any(s in k for s in ("router", "alpha", "norm", "embed", "lm_head", "engram")):
-            vals.append(float(v.float().pow(2).mean().sqrt().item()))
+        if _is_proj_matrix_key(k, v):
+            rms = float(v.float().pow(2).mean().sqrt().item())
+            if rms > 1e-12:
+                vals.append(rms)
     return round(sum(vals) / max(1, len(vals)), 6)
 
 
-def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, dtype: torch.dtype) -> dict[str, Any]:
+def _median(xs: list[float]) -> float:
+    if not xs:
+        return 0.0
+    s = sorted(xs)
+    m = len(s) // 2
+    return float(s[m]) if len(s) % 2 == 1 else 0.5 * (float(s[m - 1]) + float(s[m]))
+
+
+def _measure_step_rms_map(before: dict[str, torch.Tensor], after: dict[str, torch.Tensor]) -> tuple[dict[str, float], int]:
+    """Computes `r = ||W_after - W_before||_F / sqrt(numel)` for each actually-updated matrix tensor."""
+    rms_map: dict[str, float] = {}
+    dropped_zero = 0
+    for k, wb in before.items():
+        if not _is_proj_matrix_key(k, wb):
+            continue
+        diff = (after[k].float() - wb.float())
+        r = float(diff.pow(2).mean().sqrt().item())
+        if r > 1e-12:
+            rms_map[k] = r
+        else:
+            dropped_zero += 1
+    return rms_map, dropped_zero
+
+
+def _compare_rms_maps(rms_a: dict[str, float], rms_m: dict[str, float], family_filter: str = "") -> dict[str, Any]:
+    common = [k for k in rms_a if k in rms_m and (not family_filter or family_filter in k)]
+    if not common:
+        return {"count": 0, "median_ratio_m_over_a": None, "recommended_lr_mult": None}
+    ratios = [rms_m[k] / rms_a[k] for k in common]
+    log_diffs = [math.log(rms_a[k] / rms_m[k]) for k in common]
+    return {
+        "count": len(common),
+        "median_adam_rms": round(_median([rms_a[k] for k in common]), 7),
+        "median_muon_rms": round(_median([rms_m[k] for k in common]), 7),
+        "median_ratio_m_over_a": round(_median(ratios), 4),
+        "recommended_lr_mult": round(math.exp(_median(log_diffs)), 4),
+    }
+
+
+def _evaluate_1b_both_modes(moe: CrowdV17DeltaMoE, eval_sets: dict[str, Any], device: torch.device, dtype: torch.dtype) -> dict[str, Any]:
+    """Evaluates 1B MoE at BOTH learned routing (null_threshold=0.5) AND forced specialist (-1e9)."""
+    learned = evaluate_all(moe, eval_sets, device, dtype)
+    orig_thr = []
+    for b in moe.delta_banks.values():
+        orig_thr.append((b.router, b.router.null_threshold))
+        b.router.null_threshold = -1e9
+    try:
+        forced = evaluate_all(moe, eval_sets, device, dtype)
+    finally:
+        for r, thr in orig_thr:
+            r.null_threshold = thr
+    return {"learned": learned, "forced_specialist": forced}
+
+
+# ==============================================================================
+# PART 1: 1B MoE PAIRED CONTROLS
+# ==============================================================================
+
+def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, compute_dtype: torch.dtype) -> dict[str, Any]:
     data_dir = Path(args.data_dir)
-    schedule = build_heterogeneous_schedule(args.rounds, seed=args.seed)
+    schedule, prof_half = build_schedule_for_profile(args.sched_profile, args.rounds, seed=args.seed)
+    half_steps = float(args.half_steps) if args.half_steps is not None else prof_half
+    replay_rounds = _select_replay_rounds(schedule)
+
     cfg = CrowdV17Config()
-    anchor = load_1b_anchor(cfg, args.anchor_model, args.anchor_engram, device, dtype, engram_cpu_offload=False)
+    anchor = load_1b_anchor(cfg, args.anchor_model, args.anchor_engram, device, compute_dtype, engram_cpu_offload=False)
 
     dom_stream = Uint16ShardStream(data_dir / f"{args.domain}_train.bin", seq_len=args.seq_len, seed=args.seed)
     gen_stream = Uint16ShardStream(data_dir / "general_train.bin", seq_len=args.seq_len, seed=args.seed + 99)
@@ -141,7 +336,8 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, dtype: to
         per_loop_alpha=True, anchor_dropout_p=0.15, init_mode="zero_down", init_alpha=1.0,
     )
     moe = CrowdV17DeltaMoE(anchor, dcfg, freeze_anchor=True)
-    moe.delta_banks.to(device=device, dtype=dtype)
+    param_dtype = torch.float32 if args.precision == "fp32_master" else compute_dtype
+    moe.delta_banks.to(device=device, dtype=param_dtype)
     for b in moe.delta_banks.values():
         b.alpha.data = b.alpha.data.float()
         b.router.keys.data = b.router.keys.data.float()
@@ -149,9 +345,282 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, dtype: to
     moe.gradient_checkpointing_enable()
     init_state = _extract_delta_params(moe)
     p_to_name = {p: n for n, p in moe.delta_banks.named_parameters()}
-    use_amp = device.type == "cuda" and dtype in (torch.bfloat16, torch.float16)
+    use_amp = device.type == "cuda" and compute_dtype in (torch.bfloat16, torch.float16)
 
-    # Paired fresh vs delayed twins for every optimizer recipe!
+    def _build_opt(mode: str, cur_adam_lr: float, cur_muon_lr: float, wd_override: float | None = None) -> MuonHybridOptimizer:
+        base_wd = 0.01 if wd_override is None else wd_override
+        eff_wd = (base_wd * (cur_adam_lr / max(1e-12, cur_muon_lr))) if (args.match_shrinkage and mode != "adamw") else base_wd
+        groups = build_muon_groups_for_moe(
+            moe,
+            muon_lr=(cur_adam_lr if mode == "adamw" else cur_muon_lr),
+            gate_lr=cur_adam_lr * 1.5,
+            router_lr=cur_adam_lr * 3.0,
+            weight_decay=eff_wd,
+            normuon=(mode == "normuon"),
+        )
+        if mode == "adamw":
+            for g in groups:
+                g["use_muon"] = False
+        return MuonHybridOptimizer(groups)
+
+    def _run_local_steps(
+        base_w: dict[str, torch.Tensor],
+        mode: str,
+        cur_adam_lr: float,
+        cur_muon_lr: float,
+        batches: list[tuple[torch.LongTensor, torch.Tensor]],
+        rng_seed: int,
+        carry_in: dict[str, dict[str, Any]] | None,
+        save_carry_to: dict[str, dict[str, Any]] | None,
+        wd_override: float | None = None,
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], float, float]:
+        _load_delta_params(moe, base_w)
+        post_load_w = _extract_delta_params(moe)
+        opt = _build_opt(mode, cur_adam_lr, cur_muon_lr, wd_override=wd_override)
+        if carry_in is not None:
+            _load_opt_carry(opt, p_to_name, carry_in, m_decay=args.m_decay)
+        torch.manual_seed(rng_seed)
+        moe.train()
+        unchanged_frac = 0.0
+        t_tr0 = time.perf_counter()
+        for step_i, (bx, bmask) in enumerate(batches):
+            bx, bmask = bx.to(device), bmask.to(device)
+            opt.zero_grad(set_to_none=True)
+            with torch.autocast(device_type=device.type, dtype=compute_dtype, enabled=use_amp):
+                out = moe(bx, labels=bx, return_logits=False, domain_targets=bmask, router_loss_weight=0.35)
+            out.loss.backward()
+            torch.nn.utils.clip_grad_norm_(moe.delta_banks.parameters(), 1.0)
+            if step_i == 0:
+                before_p = [(p, p.detach().clone(), p.grad.detach().clone()) for p in moe.delta_banks.parameters() if p.grad is not None and p.ndim >= 2]
+            opt.step()
+            if step_i == 0 and before_p:
+                tot_nz = 0
+                tot_unch = 0
+                for p_ref, p_old, g_old in before_p:
+                    nz = g_old.abs() > 1e-12
+                    c_nz = int(nz.sum().item())
+                    if c_nz > 0:
+                        tot_nz += c_nz
+                        tot_unch += int(((p_ref.detach() == p_old) & nz).sum().item())
+                unchanged_frac = tot_unch / max(1, tot_nz)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        train_s = time.perf_counter() - t_tr0
+        if save_carry_to is not None:
+            _save_opt_carry(opt, p_to_name, save_carry_to)
+        del opt
+        after_w = _extract_delta_params(moe)
+        delta_clean = {k: (after_w[k] - post_load_w[k]) for k in base_w}
+        return delta_clean, post_load_w, train_s, unchanged_frac
+
+    # --- Disposable Step-1 & Steps 2-8 RMS Calibration Pilot (wd=0.0) ---
+    print(f"\n=== [1B MoE] Step-1 & Steps 2-8 RMS Calibration Pilot (precision={args.precision}, wd=0.0) ===", flush=True)
+    rms_pilot: dict[str, Any] = {}
+    step1_maps: dict[str, dict[str, float]] = {}
+    steps28_maps: dict[str, dict[str, float]] = {}
+    for m_cal in ("adamw", "muon", "normuon"):
+        d1, pl1, _, unch1 = _run_local_steps(init_state, m_cal, args.adam_lr, args.muon_lr, round_batches[0][:1], args.seed + 90001, None, None, wd_override=0.0)
+        after1 = {k: pl1[k] + d1[k] for k in pl1}
+        r1, drop1 = _measure_step_rms_map(pl1, after1)
+        step1_maps[m_cal] = r1
+
+        d8, pl8, _, _ = _run_local_steps(init_state, m_cal, args.adam_lr, args.muon_lr, round_batches[0], args.seed + 90001, None, None, wd_override=0.0)
+        after8 = {k: pl8[k] + d8[k] for k in pl8}
+        r8, drop8 = _measure_step_rms_map(after1, after8)
+        steps28_maps[m_cal] = r8
+        rms_pilot[m_cal] = {
+            "step1_active": len(r1),
+            "step1_dropped_zero": drop1,
+            "step1_unchanged_nz_grad_frac": round(unch1, 6),
+            "steps2_8_active": len(r8),
+            "steps2_8_dropped_zero": drop8,
+        }
+    for m_cal in ("muon", "normuon"):
+        rms_pilot[f"{m_cal}_vs_adamw_step1_down"] = _compare_rms_maps(step1_maps["adamw"], step1_maps[m_cal], "down_proj")
+        rms_pilot[f"{m_cal}_vs_adamw_steps2_8_down"] = _compare_rms_maps(steps28_maps["adamw"], steps28_maps[m_cal], "down_proj")
+        rms_pilot[f"{m_cal}_vs_adamw_steps2_8_up"] = _compare_rms_maps(steps28_maps["adamw"], steps28_maps[m_cal], "up_proj")
+        rms_pilot[f"{m_cal}_vs_adamw_steps2_8_gate"] = _compare_rms_maps(steps28_maps["adamw"], steps28_maps[m_cal], "gate_proj")
+    print("RMS Pilot Summary:", json.dumps(rms_pilot, indent=2), flush=True)
+
+    def _run_one_regime(
+        tag: str,
+        mode: str,
+        use_carry: bool,
+        regime: str,
+        outer_mode: str = "exp_sgd",  # exp_sgd | outer_mom_no_ns | outer_muon_ns
+        lr_mult: float = 1.0,
+        do_replay_probes: bool = False,
+        do_forced_eval: bool = True,
+    ) -> dict[str, Any]:
+        print(f"\n=== Track 1A-Clean (1B MoE, {args.sched_profile}, seed={args.seed}): {tag} ===", flush=True)
+        master = {k: v.clone() for k, v in init_state.items()}
+        history: dict[int, dict[str, torch.Tensor]] = {0: {k: v.clone() for k, v in master.items()}}
+        vel = {k: torch.zeros_like(v) for k, v in master.items()} if outer_mode != "exp_sgd" else None
+        carries = {wid: {} for wid in range(6)} if use_carry else None
+        scfg = StalenessConfig(method="naive_async" if regime == "sync" else "exp_damp", half_steps=half_steps, outer_lr=args.outer_lr)
+
+        curve = []
+        rms_log: list[float] = []
+        zero_work_ratios: list[float] = []
+        unchanged_samples: list[float] = []
+        drift_cos_buckets: dict[str, list[float]] = {"0_2": [], "3_11": [], "12p": []}
+        replay_probes: dict[str, list[dict[str, Any]]] = {"0": [], "1_2": [], "3_11": [], "12p": []}
+        train_opt_s = 0.0
+        t0 = time.perf_counter()
+        eval_ckpts = {args.rounds // 3, (2 * args.rounds) // 3, args.rounds}
+
+        for r_idx, ev_item in enumerate(schedule):
+            wid = int(ev_item["worker_id"])
+            sched_lag = int(ev_item["lag"])
+            co = r_idx if regime in ("sync", "fresh_damped") else int(ev_item["checkout_step"])
+            eff_lag = 0 if regime == "sync" else (sched_lag if regime == "fresh_damped" else (r_idx - co))
+            prog = r_idx / max(1, args.rounds)
+            decay = 0.25 + 0.75 * 0.5 * (1.0 + math.cos(math.pi * prog))
+            cur_adam_lr = args.adam_lr * decay * (lr_mult if mode == "adamw" else 1.0)
+            cur_muon_lr = args.muon_lr * decay * (lr_mult if mode != "adamw" else 1.0)
+
+            base_w = history[co]
+            rng_seed = args.seed + 10000 + r_idx
+            carry_snap = None
+            if carries is not None and do_replay_probes and regime == "async" and r_idx in replay_rounds:
+                carry_snap = {k_c: {kk: (vv.clone() if torch.is_tensor(vv) else vv) for kk, vv in v_c.items()} for k_c, v_c in carries[wid].items()}
+
+            delta_clean, post_load_w, step_train_s, unch_frac = _run_local_steps(
+                base_w, mode, cur_adam_lr, cur_muon_lr, round_batches[r_idx], rng_seed,
+                carries[wid] if carries is not None else None,
+                carries[wid] if carries is not None else None,
+            )
+            train_opt_s += step_train_s
+
+            if r_idx in (0, 15, 31, args.rounds - 1):
+                res_sq = sum(float((post_load_w[k] - base_w[k]).pow(2).sum().item()) for k in base_w)
+                del_sq = sum(float(delta_clean[k].pow(2).sum().item()) for k in base_w) + 1e-12
+                zero_work_ratios.append(round(math.sqrt(res_sq / del_sq), 6))
+                unchanged_samples.append(round(unch_frac, 6))
+            if r_idx in (0, 1, args.rounds // 2, args.rounds - 1):
+                rms_log.append(_matrix_delta_rms(delta_clean))
+
+            # Stratified True `cos(stale_packet, fresh_packet)` Replay Probe (outside train_opt_s!)
+            if do_replay_probes and regime == "async" and r_idx in replay_rounds:
+                fresh_delta, _, _, _ = _run_local_steps(
+                    master, mode, cur_adam_lr, cur_muon_lr, round_batches[r_idx], rng_seed,
+                    carry_snap, None,  # does NOT mutate live worker carry!
+                )
+                cos_sf, ratio_sf, n_act = _pooled_cos_and_ratio(delta_clean, fresh_delta)
+                drift_map = {k: (master[k] - base_w[k]) for k in base_w}
+                cos_sd, _, _ = _pooled_cos_and_ratio(delta_clean, drift_map)
+                bk = "0" if eff_lag == 0 else ("1_2" if eff_lag <= 2 else ("3_11" if eff_lag <= 11 else "12p"))
+                replay_probes[bk].append({
+                    "round": r_idx, "lag": eff_lag, "cos_stale_fresh": cos_sf,
+                    "norm_ratio_stale_fresh": ratio_sf, "cos_stale_drift": cos_sd, "active_mats": n_act,
+                })
+
+            # Compute damped packet (explicitly bypassing zero-drift shortcut for `fresh_damped`!)
+            w_damp = 1.0 if regime == "sync" else (0.5 ** (float(max(0, eff_lag)) / max(1e-6, half_steps)))
+            damped_delta: dict[str, torch.Tensor] = {}
+            c_vals = []
+            for k, d_t in delta_clean.items():
+                if regime == "fresh_damped":
+                    damped_delta[k] = d_t.float() * w_damp
+                elif regime == "sync":
+                    damped_delta[k] = d_t.float()
+                else:
+                    drift = master[k] - base_w[k]
+                    c_t, diag = project_stale_delta(d_t, drift, eff_lag, scfg)
+                    damped_delta[k] = c_t
+                    if eff_lag > 0 and _is_proj_matrix_key(k, d_t):
+                        c_vals.append(diag["cos"])
+            if c_vals:
+                bkey = "0_2" if eff_lag <= 2 else ("3_11" if eff_lag <= 11 else "12p")
+                drift_cos_buckets[bkey].append(sum(c_vals) / len(c_vals))
+
+            # Apply outer step
+            t_out0 = time.perf_counter()
+            if outer_mode == "exp_sgd":
+                for k, c_t in damped_delta.items():
+                    master[k].add_(c_t, alpha=args.outer_lr)
+            else:
+                assert vel is not None
+                outer_muon_step(
+                    master, vel, damped_delta,
+                    outer_lr=args.outer_lr, beta=args.outer_beta,
+                    use_outer_muon=(outer_mode == "outer_muon_ns"),
+                    norm_match_momentum=True,
+                    step_idx=r_idx + 1, warmup_rounds=args.outer_warmup,
+                    device=device,
+                )
+            train_opt_s += time.perf_counter() - t_out0
+
+            step_num = r_idx + 1
+            history[step_num] = {k: v.clone() for k, v in master.items()}
+
+            if step_num in eval_ckpts:
+                _load_delta_params(moe, master)
+                if step_num == args.rounds and do_forced_eval:
+                    both = _evaluate_1b_both_modes(moe, eval_sets, device, compute_dtype)
+                    ev = both["learned"]
+                    ev_forced = both["forced_specialist"]
+                else:
+                    ev = evaluate_all(moe, eval_sets, device, compute_dtype)
+                    ev_forced = None
+                pt = {
+                    "round": step_num,
+                    "dom_ce": ev[args.domain]["ce"],
+                    "dom_ppl": ev[args.domain]["ppl"],
+                    "gen_ce": ev["general"]["ce"],
+                    "gen_null_pct": ev["general"]["null_pct"],
+                    "train_opt_s": round(train_opt_s, 1),
+                    "total_wall_s": round(time.perf_counter() - t0, 1),
+                }
+                if ev_forced is not None:
+                    pt["forced_dom_ce"] = ev_forced[args.domain]["ce"]
+                    pt["forced_dom_ppl"] = ev_forced[args.domain]["ppl"]
+                    pt["forced_gen_ce"] = ev_forced["general"]["ce"]
+                curve.append(pt)
+                forced_s = f" | forced={pt['forced_dom_ppl']} ({pt['forced_dom_ce']:.4f})" if ev_forced else ""
+                print(
+                    f"[{tag:30s} r={step_num:2d}/{args.rounds}] {args.domain}: CE={pt['dom_ce']:.4f} (PPL {pt['dom_ppl']}) | "
+                    f"gen: CE={pt['gen_ce']:.4f} (null={pt['gen_null_pct']}%){forced_s} | train={pt['train_opt_s']}s wall={pt['total_wall_s']}s",
+                    flush=True,
+                )
+
+        return {
+            "curve": curve,
+            "final": curve[-1],
+            "matrix_delta_rms_samples": rms_log,
+            "bf16_zero_work_residual_ratios": zero_work_ratios,
+            "unchanged_nonzero_grad_fracs": unchanged_samples,
+            "drift_cos_buckets": {bk: {"n": len(vs), "mean": round(sum(vs) / len(vs), 4) if vs else None} for bk, vs in drift_cos_buckets.items()},
+            "replay_stale_vs_fresh": replay_probes if do_replay_probes and regime == "async" else None,
+        }
+
+    results: dict[str, Any] = {
+        "effective_config": {
+            "part": "1b_moe", "sched_profile": args.sched_profile, "precision": args.precision,
+            "seed": args.seed, "rounds": args.rounds, "local_steps": args.local_steps,
+            "adam_lr": args.adam_lr, "muon_lr": args.muon_lr, "match_shrinkage": args.match_shrinkage,
+            "outer_lr": args.outer_lr, "outer_beta": args.outer_beta, "outer_warmup": args.outer_warmup,
+            "half_steps": half_steps, "m_decay": args.m_decay,
+        },
+        "lag_stats": _lag_histogram(schedule),
+        "rms_calibration_pilot": rms_pilot,
+        "lr_bracket": {},
+        "arms": {},
+        "outer_arms": {},
+        "lag_gap_summary": {},
+    }
+
+    # Optional ±25% Sync LR Bracket on fresh AdamW & fresh Muon (before delayed comparison!)
+    if args.run_lr_bracket:
+        print("\n=== [1B MoE] ±25% Fresh Sync LR Bracket (AdamW & Muon) ===", flush=True)
+        for m_br in ("adamw", "muon"):
+            br_out: dict[str, Any] = {}
+            for mult in (0.75, 1.25):
+                tag = f"bracket_{m_br}_{mult:.2f}x_sync"
+                res_b = _run_one_regime(tag, m_br, False, "sync", lr_mult=mult, do_forced_eval=False)
+                br_out[f"{mult:.2f}x"] = {"dom_ce": res_b["final"]["dom_ce"], "dom_ppl": res_b["final"]["dom_ppl"], "gen_ce": res_b["final"]["gen_ce"]}
+            results["lr_bracket"][m_br] = br_out
+
     arm_specs = [
         ("adamw_fresh", "adamw", False),
         ("adamw_carried", "adamw", True),
@@ -159,162 +628,77 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, dtype: to
         ("muon_carried", "muon", True),
         ("normuon_carried", "normuon", True),
     ]
+    if args.arms_filter:
+        allow = {s.strip() for s in args.arms_filter.split(",") if s.strip()}
+        arm_specs = [x for x in arm_specs if x[0] in allow]
 
-    results: dict[str, Any] = {"seed": args.seed, "arms": {}, "lag_gap_summary": {}}
-    eval_ckpts = {args.rounds // 3, (2 * args.rounds) // 3, args.rounds}
-
+    regimes = ("sync", "fresh_damped", "async") if args.include_fresh_damped else ("sync", "async")
     for arm_name, mode, use_carry in arm_specs:
         arm_pair: dict[str, Any] = {}
-        for regime, is_sync in (("sync", True), ("async", False)):
-            tag = f"{arm_name}_{regime}"
-            print(f"\n=== Track 1A-Clean (1B MoE, seed={args.seed}): {tag} ===", flush=True)
-            master = {k: v.clone() for k, v in init_state.items()}
-            history: dict[int, dict[str, torch.Tensor]] = {0: {k: v.clone() for k, v in master.items()}}
-            carries = {wid: {} for wid in range(6)} if use_carry else None
-            scfg = StalenessConfig(method="naive_async" if is_sync else "exp_damp", half_steps=args.half_steps, outer_lr=args.outer_lr)
-
-            curve = []
-            rms_log: list[float] = []
-            zero_work_ratios: list[float] = []
-            lag_cos_buckets: dict[str, list[float]] = {"0_2": [], "3_11": [], "12p": []}
-            t0 = time.perf_counter()
-
-            for r_idx, ev_item in enumerate(schedule):
-                wid = ev_item["worker_id"]
-                co = r_idx if is_sync else ev_item["checkout_step"]
-                lag = r_idx - co
-                prog = r_idx / max(1, args.rounds)
-                decay = 0.25 + 0.75 * 0.5 * (1.0 + math.cos(math.pi * prog))
-                cur_adam_lr = args.adam_lr * decay
-                cur_muon_lr = args.muon_lr * decay
-
-                base_w = history[co]
-                _load_delta_params(moe, base_w)
-                # Post-load snapshot eliminates BF16 round-trip transport residual!
-                post_load_w = _extract_delta_params(moe)
-
-                # Build unified MuonHybridOptimizer (AdamW arm uses exact same class with use_muon=False!)
-                groups = build_muon_groups_for_moe(
-                    moe,
-                    muon_lr=(cur_adam_lr if mode == "adamw" else cur_muon_lr),
-                    gate_lr=cur_adam_lr * 1.5,
-                    router_lr=cur_adam_lr * 3.0,
-                    weight_decay=0.01,
-                    normuon=(mode == "normuon"),
-                )
-                if mode == "adamw":
-                    for g in groups:
-                        g["use_muon"] = False
-                opt = MuonHybridOptimizer(groups)
-                if carries is not None:
-                    _load_opt_carry(opt, p_to_name, carries[wid], m_decay=args.m_decay)
-
-                # STRICTLY PAIRED per-event RNG for identical Stochastic Anchor Dropout masks across ALL arms!
-                torch.manual_seed(args.seed + 10000 + r_idx)
-                moe.train()
-                for bx, bmask in round_batches[r_idx]:
-                    bx, bmask = bx.to(device), bmask.to(device)
-                    opt.zero_grad(set_to_none=True)
-                    with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp):
-                        out = moe(bx, labels=bx, return_logits=False, domain_targets=bmask, router_loss_weight=0.35)
-                    out.loss.backward()
-                    torch.nn.utils.clip_grad_norm_(moe.delta_banks.parameters(), 1.0)
-                    opt.step()
-
-                if carries is not None:
-                    _save_opt_carry(opt, p_to_name, carries[wid])
-                del opt
-
-                after_w = _extract_delta_params(moe)
-                delta_clean = {k: (after_w[k] - post_load_w[k]) for k in base_w}
-
-                # Log BF16 zero-work rounding residual ratio (Astra `idea_001` #5 diagnostic!)
-                if r_idx in (0, 15, 31, 47):
-                    res_sq = sum(float((post_load_w[k] - base_w[k]).pow(2).sum().item()) for k in base_w)
-                    del_sq = sum(float(delta_clean[k].pow(2).sum().item()) for k in base_w) + 1e-12
-                    zero_work_ratios.append(round(math.sqrt(res_sq / del_sq), 5))
-                if r_idx in (0, 1, 23, 47):
-                    rms_log.append(_matrix_delta_rms(delta_clean))
-
-                # Apply lag-damped outer step + record drift cosine per lag bucket
-                c_vals = []
-                for k, d_t in delta_clean.items():
-                    drift = master[k] - base_w[k]
-                    c_t, diag = project_stale_delta(d_t, drift, lag, scfg)
-                    if lag > 0 and d_t.ndim >= 2:
-                        c_vals.append(diag["cos"])
-                    master[k].add_(c_t, alpha=args.outer_lr)
-                if c_vals:
-                    mc = sum(c_vals) / len(c_vals)
-                    bkey = "0_2" if lag <= 2 else ("3_11" if lag <= 11 else "12p")
-                    lag_cos_buckets[bkey].append(mc)
-
-                step_num = r_idx + 1
-                history[step_num] = {k: v.clone() for k, v in master.items()}
-
-                if step_num in eval_ckpts:
-                    _load_delta_params(moe, master)
-                    ev = evaluate_all(moe, eval_sets, device, dtype)
-                    pt = {
-                        "round": step_num,
-                        "dom_ce": ev[args.domain]["ce"],
-                        "dom_ppl": ev[args.domain]["ppl"],
-                        "gen_ce": ev["general"]["ce"],
-                        "gen_null_pct": ev["general"]["null_pct"],
-                        "elapsed_s": round(time.perf_counter() - t0, 1),
-                    }
-                    curve.append(pt)
-                    print(
-                        f"[{tag:24s} r={step_num:2d}/{args.rounds}] {args.domain}: CE={pt['dom_ce']:.4f} (PPL {pt['dom_ppl']}) | "
-                        f"gen: CE={pt['gen_ce']:.4f} (null={pt['gen_null_pct']}%) | t={pt['elapsed_s']}s",
-                        flush=True,
-                    )
-
-            arm_pair[regime] = {
-                "curve": curve,
-                "final": curve[-1],
-                "matrix_delta_rms_samples": rms_log,
-                "bf16_zero_work_residual_ratios": zero_work_ratios,
-                "lag_bucket_mean_cos": {
-                    bk: (round(sum(vs) / len(vs), 4) if vs else None) for bk, vs in lag_cos_buckets.items()
-                },
-            }
-
-        g_nat = round(arm_pair["async"]["final"]["dom_ce"] - arm_pair["sync"]["final"]["dom_ce"], 5)
+        for reg in regimes:
+            arm_pair[reg] = _run_one_regime(
+                f"{arm_name}_{reg}", mode, use_carry, reg,
+                do_replay_probes=(reg == "async" and arm_name in ("adamw_fresh", "muon_fresh", "normuon_carried")),
+            )
         results["arms"][arm_name] = arm_pair
-        results["lag_gap_summary"][arm_name] = {
-            "sync_ce": arm_pair["sync"]["final"]["dom_ce"],
-            "sync_ppl": arm_pair["sync"]["final"]["dom_ppl"],
-            "async_ce": arm_pair["async"]["final"]["dom_ce"],
-            "async_ppl": arm_pair["async"]["final"]["dom_ppl"],
-            "G_nat": g_nat,
-            "sync_s": arm_pair["sync"]["final"]["elapsed_s"],
-            "async_s": arm_pair["async"]["final"]["elapsed_s"],
+        sync_ce = arm_pair["sync"]["final"]["dom_ce"]
+        async_ce = arm_pair["async"]["final"]["dom_ce"]
+        summary_entry: dict[str, Any] = {
+            "sync_ce": sync_ce, "sync_ppl": arm_pair["sync"]["final"]["dom_ppl"],
+            "async_ce": async_ce, "async_ppl": arm_pair["async"]["final"]["dom_ppl"],
+            "G_total_nat": round(async_ce - sync_ce, 5),
+            "sync_forced_ppl": arm_pair["sync"]["final"].get("forced_dom_ppl"),
+            "async_forced_ppl": arm_pair["async"]["final"].get("forced_dom_ppl"),
+            "sync_train_s": arm_pair["sync"]["final"]["train_opt_s"],
+            "async_train_s": arm_pair["async"]["final"]["train_opt_s"],
         }
-        print(
-            f">>> SUMMARY [{arm_name:16s}] sync={arm_pair['sync']['final']['dom_ppl']} ({arm_pair['sync']['final']['dom_ce']:.4f}) | "
-            f"async={arm_pair['async']['final']['dom_ppl']} ({arm_pair['async']['final']['dom_ce']:.4f}) | G={g_nat:+.5f} nat",
-            flush=True,
-        )
+        if "fresh_damped" in arm_pair:
+            fd_ce = arm_pair["fresh_damped"]["final"]["dom_ce"]
+            summary_entry["fresh_damped_ce"] = fd_ce
+            summary_entry["fresh_damped_ppl"] = arm_pair["fresh_damped"]["final"]["dom_ppl"]
+            summary_entry["G_step_size_nat"] = round(fd_ce - sync_ce, 5)
+            summary_entry["G_direction_nat"] = round(async_ce - fd_ce, 5)
+        results["lag_gap_summary"][arm_name] = summary_entry
+        print(f">>> SUMMARY [1B {arm_name}] {json.dumps(summary_entry)}", flush=True)
 
-    # Compute exact ΔG against matched AdamW baselines!
-    g_af = results["lag_gap_summary"]["adamw_fresh"]["G_nat"]
-    g_ac = results["lag_gap_summary"]["adamw_carried"]["G_nat"]
-    results["delta_G"] = {
-        "muon_fresh_vs_adamw_fresh": round(results["lag_gap_summary"]["muon_fresh"]["G_nat"] - g_af, 5),
-        "muon_carried_vs_adamw_carried": round(results["lag_gap_summary"]["muon_carried"]["G_nat"] - g_ac, 5),
-        "normuon_carried_vs_adamw_carried": round(results["lag_gap_summary"]["normuon_carried"]["G_nat"] - g_ac, 5),
-    }
-    print("\n=== FINAL ΔG TABLE (1B MoE Paired Controls) ===", json.dumps(results["delta_G"], indent=2), flush=True)
+    if args.include_outer_arms:
+        outer_specs = [
+            ("adamw_fresh_outer_mom_no_ns", "adamw", False, "outer_mom_no_ns"),
+            ("adamw_fresh_outer_muon_ns", "adamw", False, "outer_muon_ns"),
+            ("normuon_carried_outer_muon_ns", "normuon", True, "outer_muon_ns"),
+        ]
+        for o_name, mode, use_carry, o_mode in outer_specs:
+            results["outer_arms"][o_name] = _run_one_regime(o_name, mode, use_carry, "async", outer_mode=o_mode)
+
+    if "adamw_fresh" in results["lag_gap_summary"] and "muon_fresh" in results["lag_gap_summary"]:
+        af = results["lag_gap_summary"]["adamw_fresh"]
+        mf = results["lag_gap_summary"]["muon_fresh"]
+        dg: dict[str, Any] = {"muon_fresh_vs_adamw_fresh_dG_total": round(mf["G_total_nat"] - af["G_total_nat"], 5)}
+        if "G_direction_nat" in af:
+            dg["muon_fresh_vs_adamw_fresh_dG_direction"] = round(mf["G_direction_nat"] - af["G_direction_nat"], 5)
+        if "adamw_carried" in results["lag_gap_summary"]:
+            ac = results["lag_gap_summary"]["adamw_carried"]
+            for cand in ("muon_carried", "normuon_carried"):
+                if cand in results["lag_gap_summary"]:
+                    cc = results["lag_gap_summary"][cand]
+                    dg[f"{cand}_vs_adamw_carried_dG_total"] = round(cc["G_total_nat"] - ac["G_total_nat"], 5)
+                    if "G_direction_nat" in ac:
+                        dg[f"{cand}_vs_adamw_carried_dG_direction"] = round(cc["G_direction_nat"] - ac["G_direction_nat"], 5)
+        results["delta_G"] = dg
+        print("\n=== FINAL ΔG TABLE (1B MoE) ===", json.dumps(dg, indent=2), flush=True)
     return results
 
 
-def _run_85m_dense_paired(args: argparse.Namespace, device: torch.device, dtype: torch.dtype) -> dict[str, Any]:
-    """Deconfounded 85M Dense Crowd-v1.7 Pretraining: Grouped AdamW (identical engram_lr=4e-3, wd=0,
-    FP32 moments, decay exclusions!) vs Muon vs NorMuon on BOTH Sync and max_lag=31 Async."""
+# ==============================================================================
+# PART 2: 85M DENSE PAIRED CONTROLS
+# ==============================================================================
+
+def _run_85m_dense_paired(args: argparse.Namespace, device: torch.device, compute_dtype: torch.dtype) -> dict[str, Any]:
     data_dir = Path(args.data_dir)
     n_rounds = args.rounds
-    schedule = build_heterogeneous_schedule(n_rounds, seed=args.seed)
+    schedule, prof_half = build_schedule_for_profile(args.sched_profile, n_rounds, seed=args.seed)
+    half_steps = float(args.half_steps) if args.half_steps is not None else prof_half
+    replay_rounds = _select_replay_rounds(schedule)
 
     cfg = CrowdV17Config(
         vocab_size=65536, hidden_size=512, intermediate_size=1408,
@@ -324,11 +708,12 @@ def _run_85m_dense_paired(args: argparse.Namespace, device: torch.device, dtype:
         engram_buckets=65537, engram_dim=256, engram_layer=2,
     )
     torch.manual_seed(args.seed + 1000)
-    model = CrowdV17Anchor(cfg).to(device=device, dtype=dtype)
+    param_dtype = torch.float32 if args.precision == "fp32_master" else compute_dtype
+    model = CrowdV17Anchor(cfg).to(device=device, dtype=param_dtype)
     model.set_engram_cpu_offload(False)
     init_state = {k: v.detach().float().cpu().clone() for k, v in model.state_dict().items()}
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"\n=== Track 1A-Clean Part 2: Deconfounded Dense {n_params/1e6:.1f}M ({n_rounds} rounds, seed={args.seed}) ===", flush=True)
+    print(f"\n=== Track 1A-Clean Part 2: Deconfounded Dense {n_params/1e6:.1f}M ({n_rounds}r, {args.sched_profile}, {args.precision}, seed={args.seed}) ===", flush=True)
 
     gen_s = Uint16ShardStream(data_dir / "general_train.bin", seq_len=args.seq_len, seed=args.seed)
     code_s = Uint16ShardStream(data_dir / "code_train.bin", seq_len=args.seq_len, seed=args.seed + 5)
@@ -342,7 +727,7 @@ def _run_85m_dense_paired(args: argparse.Namespace, device: torch.device, dtype:
     }
     for k_e, b_e in eval_sets.items():
         assert len(b_e) > 0, f"Empty eval split for {k_e}!"
-    use_amp = device.type == "cuda" and dtype in (torch.bfloat16, torch.float16)
+    use_amp = device.type == "cuda" and compute_dtype in (torch.bfloat16, torch.float16)
 
     def _load_full(st: dict[str, torch.Tensor]) -> None:
         with torch.no_grad():
@@ -354,128 +739,308 @@ def _run_85m_dense_paired(args: argparse.Namespace, device: torch.device, dtype:
     def _ext_full() -> dict[str, torch.Tensor]:
         return {k: v.detach().float().cpu().clone() for k, v in model.state_dict().items()}
 
+    def _build_dense_opt(mode: str, mult: float, lr_mult: float = 1.0, wd_override: float | None = None) -> MuonHybridOptimizer:
+        base_wd = 0.05 if wd_override is None else wd_override
+        a_lr = args.dense_adam_lr * mult * (lr_mult if mode == "adamw" else 1.0)
+        m_lr = args.dense_muon_lr * mult * (lr_mult if mode != "adamw" else 1.0)
+        eff_muon_wd = (base_wd * (a_lr / max(1e-12, m_lr))) if (args.match_shrinkage and mode != "adamw") else base_wd
+        groups = build_muon_groups_for_dense(
+            model,
+            muon_lr=(a_lr if mode == "adamw" else m_lr),
+            adam_lr=a_lr,
+            engram_lr=args.engram_lr * mult,
+            weight_decay=base_wd,
+            normuon=(mode == "normuon"),
+        )
+        for g in groups:
+            if g.get("name") == "muon_2d" and mode != "adamw":
+                g["weight_decay"] = eff_muon_wd
+            if mode == "adamw":
+                g["use_muon"] = False
+        return MuonHybridOptimizer(groups)
+
+    def _run_dense_local(
+        base_w: dict[str, torch.Tensor],
+        mode: str,
+        mult: float,
+        batches: list[torch.LongTensor],
+        rng_seed: int,
+        lr_mult: float = 1.0,
+        wd_override: float | None = None,
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], float, float]:
+        _load_full(base_w)
+        post_load_w = _ext_full()
+        opt = _build_dense_opt(mode, mult, lr_mult=lr_mult, wd_override=wd_override)
+        torch.manual_seed(rng_seed)
+        model.train()
+        unchanged_frac = 0.0
+        t_tr0 = time.perf_counter()
+        for step_i, bx in enumerate(batches):
+            bx = bx.to(device)
+            opt.zero_grad(set_to_none=True)
+            with torch.autocast(device_type=device.type, dtype=compute_dtype, enabled=use_amp):
+                out = model(bx, labels=bx, return_logits=False, run_mtp=False)
+            out.loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            if step_i == 0:
+                before_p = [(p, p.detach().clone(), p.grad.detach().clone()) for n, p in model.named_parameters() if p.grad is not None and _is_proj_matrix_key(n, p)]
+            opt.step()
+            if step_i == 0 and before_p:
+                tot_nz = 0
+                tot_unch = 0
+                for p_ref, p_old, g_old in before_p:
+                    nz = g_old.abs() > 1e-12
+                    c_nz = int(nz.sum().item())
+                    if c_nz > 0:
+                        tot_nz += c_nz
+                        tot_unch += int(((p_ref.detach() == p_old) & nz).sum().item())
+                unchanged_frac = tot_unch / max(1, tot_nz)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        train_s = time.perf_counter() - t_tr0
+        del opt
+        after_w = _ext_full()
+        delta_clean = {k: (after_w[k] - post_load_w[k]) for k in base_w}
+        return delta_clean, post_load_w, train_s, unchanged_frac
+
+    # --- Disposable Step-1 & Steps 2-8 RMS Calibration Pilot (wd=0.0, peak LR mult=1.0) ---
+    print(f"\n=== [85M Dense] Step-1 & Steps 2-8 RMS Calibration Pilot (precision={args.precision}, wd=0.0) ===", flush=True)
+    rms_pilot: dict[str, Any] = {}
+    s1_maps: dict[str, dict[str, float]] = {}
+    s28_maps: dict[str, dict[str, float]] = {}
+    for m_cal in ("adamw", "muon", "normuon"):
+        d1, pl1, _, unch1 = _run_dense_local(init_state, m_cal, 1.0, round_batches[0][:1], args.seed + 91001, wd_override=0.0)
+        a1 = {k: pl1[k] + d1[k] for k in pl1}
+        r1, drop1 = _measure_step_rms_map(pl1, a1)
+        s1_maps[m_cal] = r1
+
+        d8, pl8, _, _ = _run_dense_local(init_state, m_cal, 1.0, round_batches[0], args.seed + 91001, wd_override=0.0)
+        a8 = {k: pl8[k] + d8[k] for k in pl8}
+        r8, drop8 = _measure_step_rms_map(a1, a8)
+        s28_maps[m_cal] = r8
+        rms_pilot[m_cal] = {
+            "step1_active": len(r1), "step1_dropped_zero": drop1,
+            "step1_unchanged_nz_grad_frac": round(unch1, 6),
+            "steps2_8_active": len(r8), "steps2_8_dropped_zero": drop8,
+        }
+    for m_cal in ("muon", "normuon"):
+        rms_pilot[f"{m_cal}_vs_adamw_step1_all"] = _compare_rms_maps(s1_maps["adamw"], s1_maps[m_cal], "")
+        rms_pilot[f"{m_cal}_vs_adamw_step1_attn"] = _compare_rms_maps(s1_maps["adamw"], s1_maps[m_cal], "attn")
+        rms_pilot[f"{m_cal}_vs_adamw_step1_mlp"] = _compare_rms_maps(s1_maps["adamw"], s1_maps[m_cal], "mlp")
+        rms_pilot[f"{m_cal}_vs_adamw_steps2_8_all"] = _compare_rms_maps(s28_maps["adamw"], s28_maps[m_cal], "")
+    print("Dense RMS Pilot Summary:", json.dumps(rms_pilot, indent=2), flush=True)
+
+    def _run_dense_regime(
+        tag: str,
+        mode: str,
+        regime: str,
+        outer_mode: str = "exp_sgd",  # exp_sgd | outer_mom_no_ns | outer_muon_ns
+        lr_mult: float = 1.0,
+        do_replay_probes: bool = False,
+    ) -> dict[str, Any]:
+        print(f"\n--- {tag} ---", flush=True)
+        master = {k: v.clone() for k, v in init_state.items()}
+        history = {0: {k: v.clone() for k, v in master.items()}}
+        vel = {k: torch.zeros_like(v) for k, v in master.items()} if outer_mode != "exp_sgd" else None
+        scfg = StalenessConfig(method="naive_async" if regime == "sync" else "exp_damp", half_steps=half_steps, outer_lr=args.outer_lr)
+        t0 = time.perf_counter()
+        train_opt_s = 0.0
+        curve = []
+        rms_log = []
+        replay_probes: dict[str, list[dict[str, Any]]] = {"0": [], "1_2": [], "3_11": [], "12p": []}
+        eval_ckpts = {n_rounds // 2, n_rounds}
+
+        for r_idx, ev_item in enumerate(schedule):
+            sched_lag = int(ev_item["lag"])
+            co = r_idx if regime in ("sync", "fresh_damped") else int(ev_item["checkout_step"])
+            eff_lag = 0 if regime == "sync" else (sched_lag if regime == "fresh_damped" else (r_idx - co))
+            base_w = history[co]
+            prog = r_idx / float(n_rounds)
+            mult = min(1.0, (r_idx + 1) / 6.0) * (0.2 + 0.8 * 0.5 * (1.0 + math.cos(math.pi * prog)))
+            rng_seed = args.seed + 20000 + r_idx
+
+            delta_clean, _, step_train_s, _ = _run_dense_local(base_w, mode, mult, round_batches[r_idx], rng_seed, lr_mult=lr_mult)
+            train_opt_s += step_train_s
+            if r_idx in (0, 5, n_rounds - 1):
+                rms_log.append(_matrix_delta_rms(delta_clean))
+
+            if do_replay_probes and regime == "async" and r_idx in replay_rounds:
+                fresh_delta, _, _, _ = _run_dense_local(master, mode, mult, round_batches[r_idx], rng_seed, lr_mult=lr_mult)
+                cos_sf, ratio_sf, n_act = _pooled_cos_and_ratio(delta_clean, fresh_delta)
+                drift_map = {k: (master[k] - base_w[k]) for k in base_w}
+                cos_sd, _, _ = _pooled_cos_and_ratio(delta_clean, drift_map)
+                bk = "0" if eff_lag == 0 else ("1_2" if eff_lag <= 2 else ("3_11" if eff_lag <= 11 else "12p"))
+                replay_probes[bk].append({
+                    "round": r_idx, "lag": eff_lag, "cos_stale_fresh": cos_sf,
+                    "norm_ratio_stale_fresh": ratio_sf, "cos_stale_drift": cos_sd, "active_mats": n_act,
+                })
+
+            w_damp = 1.0 if regime == "sync" else (0.5 ** (float(max(0, eff_lag)) / max(1e-6, half_steps)))
+            damped_delta: dict[str, torch.Tensor] = {}
+            for k, d_t in delta_clean.items():
+                if regime == "fresh_damped":
+                    damped_delta[k] = d_t.float() * w_damp
+                elif regime == "sync":
+                    damped_delta[k] = d_t.float()
+                else:
+                    drift = master[k] - base_w[k]
+                    c_t, _ = project_stale_delta(d_t, drift, eff_lag, scfg)
+                    damped_delta[k] = c_t
+
+            t_out0 = time.perf_counter()
+            if outer_mode == "exp_sgd":
+                for k, c_t in damped_delta.items():
+                    master[k].add_(c_t, alpha=args.outer_lr)
+            else:
+                assert vel is not None
+                outer_muon_step(
+                    master, vel, damped_delta,
+                    outer_lr=args.outer_lr, beta=args.outer_beta,
+                    use_outer_muon=(outer_mode == "outer_muon_ns"),
+                    norm_match_momentum=True,
+                    step_idx=r_idx + 1, warmup_rounds=args.outer_warmup,
+                    device=device,
+                )
+            train_opt_s += time.perf_counter() - t_out0
+
+            step_num = r_idx + 1
+            history[step_num] = {k: v.clone() for k, v in master.items()}
+
+            if step_num in eval_ckpts:
+                _load_full(master)
+                ev = evaluate_all(model, eval_sets, device, compute_dtype)
+                pt = {
+                    "round": step_num,
+                    "gen_ce": ev["general"]["ce"],
+                    "gen_ppl": ev["general"]["ppl"],
+                    "code_ce": ev["code"]["ce"],
+                    "code_ppl": ev["code"]["ppl"],
+                    "train_opt_s": round(train_opt_s, 1),
+                    "total_wall_s": round(time.perf_counter() - t0, 1),
+                }
+                curve.append(pt)
+                print(
+                    f"[{tag:34s} r={step_num:2d}/{n_rounds}] gen: CE={pt['gen_ce']:.4f} (PPL {pt['gen_ppl']}) | "
+                    f"code: CE={pt['code_ce']:.4f} (PPL {pt['code_ppl']}) | train={pt['train_opt_s']}s wall={pt['total_wall_s']}s",
+                    flush=True,
+                )
+
+        return {
+            "curve": curve,
+            "final": curve[-1],
+            "matrix_delta_rms_samples": rms_log,
+            "replay_stale_vs_fresh": replay_probes if do_replay_probes and regime == "async" else None,
+        }
+
+    results: dict[str, Any] = {
+        "effective_config": {
+            "part": "85m_dense", "params_m": round(n_params / 1e6, 2),
+            "sched_profile": args.sched_profile, "precision": args.precision,
+            "seed": args.seed, "rounds": n_rounds, "local_steps": args.local_steps,
+            "dense_adam_lr": args.dense_adam_lr, "dense_muon_lr": args.dense_muon_lr,
+            "engram_lr": args.engram_lr, "match_shrinkage": args.match_shrinkage,
+            "outer_lr": args.outer_lr, "outer_beta": args.outer_beta, "outer_warmup": args.outer_warmup,
+            "half_steps": half_steps,
+        },
+        "lag_stats": _lag_histogram(schedule),
+        "rms_calibration_pilot": rms_pilot,
+        "lr_bracket": {},
+        "arms": {},
+        "outer_arms": {},
+        "lag_gap_summary": {},
+    }
+
+    if args.run_lr_bracket:
+        print("\n=== [85M Dense] ±25% Fresh Sync LR Bracket (Grouped AdamW & Muon) ===", flush=True)
+        for m_br in ("adamw", "muon"):
+            br_out: dict[str, Any] = {}
+            for mult in (0.75, 1.25):
+                tag = f"dense_bracket_{m_br}_{mult:.2f}x_sync"
+                res_b = _run_dense_regime(tag, m_br, "sync", lr_mult=mult)
+                br_out[f"{mult:.2f}x"] = {"gen_ce": res_b["final"]["gen_ce"], "code_ce": res_b["final"]["code_ce"]}
+            results["lr_bracket"][m_br] = br_out
+
     arms = [
         ("grouped_adamw", "adamw"),
         ("muon_hybrid", "muon"),
         ("normuon_hybrid", "normuon"),
     ]
-    results: dict[str, Any] = {"seed": args.seed, "params_m": round(n_params / 1e6, 2), "rounds": n_rounds, "arms": {}, "lag_gap_summary": {}}
-    eval_ckpts = {n_rounds // 2, n_rounds}
+    if args.arms_filter:
+        allow = {s.strip() for s in args.arms_filter.split(",") if s.strip()}
+        arms = [x for x in arms if x[0] in allow]
 
+    regimes = ("sync", "fresh_damped", "async") if args.include_fresh_damped else ("sync", "async")
     for arm_name, mode in arms:
         arm_pair: dict[str, Any] = {}
-        for regime, is_sync in (("sync", True), ("async", False)):
-            tag = f"dense_{arm_name}_{regime}"
-            print(f"\n--- {tag} ---", flush=True)
-            master = {k: v.clone() for k, v in init_state.items()}
-            history = {0: {k: v.clone() for k, v in master.items()}}
-            scfg = StalenessConfig(method="naive_async" if is_sync else "exp_damp", half_steps=args.half_steps, outer_lr=args.outer_lr)
-            t0 = time.perf_counter()
-            curve = []
-            rms_log = []
-
-            for r_idx, ev_item in enumerate(schedule):
-                co = r_idx if is_sync else ev_item["checkout_step"]
-                lag = r_idx - co
-                base_w = history[co]
-                _load_full(base_w)
-                post_load_w = _ext_full()
-
-                prog = r_idx / float(n_rounds)
-                mult = min(1.0, (r_idx + 1) / 6.0) * (0.2 + 0.8 * 0.5 * (1.0 + math.cos(math.pi * prog)))
-                # EXACT SAME grouping, Engram LR (4e-3, wd=0), decay exclusions & FP32 moments for ALL 3 arms!
-                groups = build_muon_groups_for_dense(
-                    model,
-                    muon_lr=(args.dense_adam_lr if mode == "adamw" else args.dense_muon_lr) * mult,
-                    adam_lr=args.dense_adam_lr * mult,
-                    engram_lr=args.engram_lr * mult,
-                    weight_decay=0.05,
-                    normuon=(mode == "normuon"),
-                )
-                if mode == "adamw":
-                    for g in groups:
-                        g["use_muon"] = False
-                opt = MuonHybridOptimizer(groups)
-
-                torch.manual_seed(args.seed + 20000 + r_idx)
-                model.train()
-                for bx in round_batches[r_idx]:
-                    bx = bx.to(device)
-                    opt.zero_grad(set_to_none=True)
-                    with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp):
-                        out = model(bx, labels=bx, return_logits=False, run_mtp=False)
-                    out.loss.backward()
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                    opt.step()
-                del opt
-
-                after_w = _ext_full()
-                delta_clean = {k: (after_w[k] - post_load_w[k]) for k in master}
-                if r_idx in (0, 5, n_rounds - 1):
-                    rms_log.append(_matrix_delta_rms(delta_clean))
-
-                for k, d_t in delta_clean.items():
-                    drift = master[k] - base_w[k]
-                    c_t, _ = project_stale_delta(d_t, drift, lag, scfg)
-                    master[k].add_(c_t, alpha=args.outer_lr)
-
-                step_num = r_idx + 1
-                history[step_num] = {k: v.clone() for k, v in master.items()}
-
-                if step_num in eval_ckpts:
-                    _load_full(master)
-                    ev = evaluate_all(model, eval_sets, device, dtype)
-                    pt = {
-                        "round": step_num,
-                        "gen_ce": ev["general"]["ce"],
-                        "gen_ppl": ev["general"]["ppl"],
-                        "code_ce": ev["code"]["ce"],
-                        "code_ppl": ev["code"]["ppl"],
-                        "elapsed_s": round(time.perf_counter() - t0, 1),
-                    }
-                    curve.append(pt)
-                    print(
-                        f"[{tag:30s} r={step_num:2d}/{n_rounds}] gen: CE={pt['gen_ce']:.4f} (PPL {pt['gen_ppl']}) | "
-                        f"code: CE={pt['code_ce']:.4f} (PPL {pt['code_ppl']}) | t={pt['elapsed_s']}s",
-                        flush=True,
-                    )
-
-            arm_pair[regime] = {"curve": curve, "final": curve[-1], "matrix_delta_rms_samples": rms_log}
-
-        g_gen = round(arm_pair["async"]["final"]["gen_ce"] - arm_pair["sync"]["final"]["gen_ce"], 5)
-        g_code = round(arm_pair["async"]["final"]["code_ce"] - arm_pair["sync"]["final"]["code_ce"], 5)
+        for reg in regimes:
+            arm_pair[reg] = _run_dense_regime(
+                f"dense_{arm_name}_{reg}", mode, reg,
+                do_replay_probes=(reg == "async"),
+            )
         results["arms"][arm_name] = arm_pair
-        results["lag_gap_summary"][arm_name] = {
-            "sync_gen_ce": arm_pair["sync"]["final"]["gen_ce"],
-            "async_gen_ce": arm_pair["async"]["final"]["gen_ce"],
-            "G_gen_nat": g_gen,
-            "sync_code_ce": arm_pair["sync"]["final"]["code_ce"],
-            "async_code_ce": arm_pair["async"]["final"]["code_ce"],
-            "G_code_nat": g_code,
-            "sync_s": arm_pair["sync"]["final"]["elapsed_s"],
-            "async_s": arm_pair["async"]["final"]["elapsed_s"],
+        sg, ag = arm_pair["sync"]["final"]["gen_ce"], arm_pair["async"]["final"]["gen_ce"]
+        sc, ac = arm_pair["sync"]["final"]["code_ce"], arm_pair["async"]["final"]["code_ce"]
+        entry: dict[str, Any] = {
+            "sync_gen_ce": sg, "async_gen_ce": ag, "G_gen_total": round(ag - sg, 5),
+            "sync_code_ce": sc, "async_code_ce": ac, "G_code_total": round(ac - sc, 5),
+            "sync_train_s": arm_pair["sync"]["final"]["train_opt_s"],
+            "async_train_s": arm_pair["async"]["final"]["train_opt_s"],
         }
-        print(f">>> SUMMARY [dense_{arm_name}] G_gen={g_gen:+.5f} nat | G_code={g_code:+.5f} nat", flush=True)
+        if "fresh_damped" in arm_pair:
+            fg = arm_pair["fresh_damped"]["final"]["gen_ce"]
+            fc = arm_pair["fresh_damped"]["final"]["code_ce"]
+            entry["fresh_damped_gen_ce"] = fg
+            entry["fresh_damped_code_ce"] = fc
+            entry["G_gen_step_size"] = round(fg - sg, 5)
+            entry["G_gen_direction"] = round(ag - fg, 5)
+            entry["G_code_step_size"] = round(fc - sc, 5)
+            entry["G_code_direction"] = round(ac - fc, 5)
+        results["lag_gap_summary"][arm_name] = entry
+        print(f">>> SUMMARY [dense_{arm_name}] {json.dumps(entry)}", flush=True)
 
+    if args.include_outer_arms:
+        outer_specs = [
+            ("dense_grouped_adamw_outer_mom_no_ns", "adamw", "outer_mom_no_ns"),
+            ("dense_grouped_adamw_outer_muon_ns", "adamw", "outer_muon_ns"),
+            ("dense_normuon_outer_muon_ns", "normuon", "outer_muon_ns"),
+        ]
+        for o_name, mode, o_mode in outer_specs:
+            results["outer_arms"][o_name] = _run_dense_regime(o_name, mode, "async", outer_mode=o_mode)
+
+    if "grouped_adamw" in results["lag_gap_summary"]:
+        ga = results["lag_gap_summary"]["grouped_adamw"]
+        dg = {}
+        for cand in ("muon_hybrid", "normuon_hybrid"):
+            if cand in results["lag_gap_summary"]:
+                cc = results["lag_gap_summary"][cand]
+                dg[f"{cand}_dG_gen_total"] = round(cc["G_gen_total"] - ga["G_gen_total"], 5)
+                dg[f"{cand}_dG_code_total"] = round(cc["G_code_total"] - ga["G_code_total"], 5)
+                if "G_gen_direction" in ga:
+                    dg[f"{cand}_dG_gen_direction"] = round(cc["G_gen_direction"] - ga["G_gen_direction"], 5)
+                    dg[f"{cand}_dG_code_direction"] = round(cc["G_code_direction"] - ga["G_code_direction"], 5)
+        results["delta_G"] = dg
+        print("\n=== FINAL ΔG TABLE (85M Dense Deconfounded) ===", json.dumps(dg, indent=2), flush=True)
     return results
 
 
 def main() -> None:
     args = parse_args()
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    tag = args.run_tag.strip() or f"{args.part}_{args.sched_profile}_{args.precision}_r{args.rounds}_s{args.seed}"
+    run_dir = Path(args.out_dir) / tag
+    run_dir.mkdir(parents=True, exist_ok=True)
+
     device = torch.device(args.device)
     gpu_idx = (device.index or 0) if device.type == "cuda" else None
-    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    compute_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     lock_ctx = GpuFileLock(args.gpu_lock_dir, gpu_idx, wait=True) if (args.gpu_lock_dir and gpu_idx is not None) else nullcontext()
 
     with lock_ctx:
         if args.part == "1b_moe":
-            res = _run_1b_moe_paired(args, device, dtype)
+            res = _run_1b_moe_paired(args, device, compute_dtype)
         else:
-            res = _run_85m_dense_paired(args, device, dtype)
+            res = _run_85m_dense_paired(args, device, compute_dtype)
 
-    out_p = out_dir / f"paired_{args.part}_seed{args.seed}.json"
+    out_p = run_dir / "results.json"
     out_p.write_text(json.dumps(res, indent=2), encoding="utf-8")
     print(f"\n=== SAVED TRACK 1A-CLEAN RESULTS TO {out_p} ===", flush=True)
 

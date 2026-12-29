@@ -246,24 +246,27 @@ def outer_muon_step(
     outer_lr: float = 0.75,
     beta: float = 0.55,
     use_outer_muon: bool = True,
+    norm_match_momentum: bool = True,
     step_idx: int = 1,
     warmup_rounds: int = 4,
     device: torch.device | None = None,
 ) -> None:
-    """Server-side Outer-Muon (or β-matched outer momentum without NS) step.
+    """Server-side Outer-Muon (or norm-matched β-momentum without NS5) step.
 
     Fixes all boundary edge cases audited in tandem:
       1. Warmup (`step_idx <= warmup_rounds`) disables BOTH outer momentum AND Newton-Schulz.
       2. Zero/inactive slices (`||d|| <= 1e-8`) are strictly skipped so stale server velocity
          can NEVER resurrect a zero packet or drift an inactive expert!
-      3. For 3D batched expert tensors `[E, in, out]`, norm check & NS5 run independently per slice!
+      3. For 3D batched expert tensors `[E, in, out]`, norm check, momentum & NS5 run per slice!
+      4. `norm_match_momentum=True` normalizes the `use_outer_muon=False` matrix direction to the
+         EXACT same clean per-slice norm `||d||` as the NS5 branch, eliminating the `0.75*d` vs
+         `1.0*d` magnitude confound at β=0.5 (Astra #002 audit) and skipping degenerate zero dirs!
     """
     for k, d in clean_delta.items():
         if k not in master:
             continue
-        is_matrix = (
-            use_outer_muon
-            and step_idx > warmup_rounds
+        is_matrix_cand = (
+            step_idx > warmup_rounds
             and d.ndim in (2, 3)
             and min(d.shape[-2], d.shape[-1]) >= 8
             and not any(s in k for s in ("router", "alpha", "norm", "embed", "lm_head", "engram"))
@@ -283,11 +286,19 @@ def outer_muon_step(
                 else:
                     ve.mul_(beta).add_(de, alpha=1.0 - beta)
                     upd = de.lerp(ve, beta)
-                if is_matrix:
-                    u_dev = upd.to(device) if device is not None else upd
-                    orth = zeropower_via_newtonschulz5(u_dev, steps=5).float().cpu()
-                    o_norm = float(orth.norm().item()) + 1e-8
-                    upd = orth * (de_norm / o_norm)
+                if is_matrix_cand:
+                    u_norm = float(upd.norm().item())
+                    if u_norm <= 1e-8:
+                        continue
+                    if use_outer_muon:
+                        u_dev = upd.to(device) if device is not None else upd
+                        orth = zeropower_via_newtonschulz5(u_dev, steps=5).float().cpu()
+                        o_norm = float(orth.norm().item())
+                        if o_norm <= 1e-8:
+                            continue
+                        upd = orth * (de_norm / o_norm)
+                    elif norm_match_momentum:
+                        upd = upd * (de_norm / u_norm)
                 master[k][e].add_(upd, alpha=outer_lr)
         else:
             d_norm = float(d.norm().item())
@@ -300,9 +311,17 @@ def outer_muon_step(
             else:
                 v.mul_(beta).add_(d, alpha=1.0 - beta)
                 upd = d.lerp(v, beta)
-            if is_matrix:
-                u_dev = upd.to(device) if device is not None else upd
-                orth = zeropower_via_newtonschulz5(u_dev, steps=5).float().cpu()
-                o_norm = float(orth.norm().item()) + 1e-8
-                upd = orth * (d_norm / o_norm)
+            if is_matrix_cand:
+                u_norm = float(upd.norm().item())
+                if u_norm <= 1e-8:
+                    continue
+                if use_outer_muon:
+                    u_dev = upd.to(device) if device is not None else upd
+                    orth = zeropower_via_newtonschulz5(u_dev, steps=5).float().cpu()
+                    o_norm = float(orth.norm().item())
+                    if o_norm <= 1e-8:
+                        continue
+                    upd = orth * (d_norm / o_norm)
+                elif norm_match_momentum:
+                    upd = upd * (d_norm / u_norm)
             master[k].add_(upd, alpha=outer_lr)
