@@ -103,7 +103,7 @@ def build_schedule_for_profile(profile: str, total_rounds: int, seed: int) -> tu
     if profile == "stress_31":
         return build_heterogeneous_schedule(total_rounds, seed=seed), 12.0
 
-    # `rust_v2_8`: mirrors `crowdgpt-v2/crates/cg-proto/src/scheduler.rs` (calibrated H, max_lag=8, half_life=3.0)
+    # `rust_v2_8`: TRUE Rust `cg-verify` lag>8 drop & recalibrated work (NO fictitious checkout clamping!)
     g = torch.Generator().manual_seed(seed + 505)
     workers = [
         (0, "fast", 1.0),
@@ -120,18 +120,24 @@ def build_schedule_for_profile(profile: str, total_rounds: int, seed: int) -> tu
 
     events: list[dict[str, Any]] = []
     server_step = 0
+    dropped_stale = 0
     while len(events) < total_rounds:
         fin_t, wid, tier, base_dur, co_step = heapq.heappop(pq)
-        # Rust scheduler drops/clamps beyond max_lag=8 (calibrated workers check out within 8 steps)
-        eff_co = max(co_step, server_step - 8)
-        lag = server_step - eff_co
+        lag = server_step - co_step
+        if lag > 8:
+            # Mirror `cg-verify/src/lib.rs`: reject stale lag > 8 submission, worker checks out fresh server_step!
+            dropped_stale += 1
+            jitter = 0.85 + 0.30 * float(torch.rand((), generator=g).item())
+            heapq.heappush(pq, (fin_t + base_dur * jitter, wid, tier, base_dur, server_step))
+            continue
         events.append({
             "round": server_step,
             "worker_id": wid,
             "tier": tier,
-            "checkout_step": eff_co,
+            "checkout_step": co_step,
             "lag": lag,
             "sim_time": round(fin_t, 2),
+            "dropped_stale_so_far": dropped_stale,
         })
         server_step += 1
         jitter = 0.85 + 0.30 * float(torch.rand((), generator=g).item())
@@ -154,6 +160,7 @@ def _lag_histogram(schedule: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "max_lag": max(lags) if lags else 0,
         "mean_lag": round(sum(lags) / max(1, len(lags)), 2),
+        "dropped_stale_total": int(schedule[-1].get("dropped_stale_so_far", 0)) if schedule else 0,
         "buckets": buckets,
         "checkout_trace": [int(ev["checkout_step"]) for ev in schedule],
     }
@@ -292,18 +299,23 @@ def _compare_rms_maps(rms_a: dict[str, float], rms_m: dict[str, float], family_f
 
 
 def _evaluate_1b_both_modes(moe: CrowdV17DeltaMoE, eval_sets: dict[str, Any], device: torch.device, dtype: torch.dtype) -> dict[str, Any]:
-    """Evaluates 1B MoE at BOTH learned routing (null_threshold=0.5) AND forced specialist (-1e9)."""
+    """Evaluates 1B MoE at (1) learned routing (`null_threshold=0.5`), (2) no-null sigmoid (`-1e9`),
+    AND (3) true unit-weight `always_on` (isolates expert weights from sigmoid calibration!)."""
     learned = evaluate_all(moe, eval_sets, device, dtype)
-    orig_thr = []
+    orig_state = []
     for b in moe.delta_banks.values():
-        orig_thr.append((b.router, b.router.null_threshold))
+        orig_state.append((b, b.router, b.router.null_threshold, b.cfg.single_expert_gate_mode))
         b.router.null_threshold = -1e9
     try:
-        forced = evaluate_all(moe, eval_sets, device, dtype)
+        forced_no_null = evaluate_all(moe, eval_sets, device, dtype)
+        for b, _, _, _ in orig_state:
+            b.cfg.single_expert_gate_mode = "always_on"
+        always_on_unit = evaluate_all(moe, eval_sets, device, dtype)
     finally:
-        for r, thr in orig_thr:
+        for b, r, thr, gm in orig_state:
             r.null_threshold = thr
-    return {"learned": learned, "forced_specialist": forced}
+            b.cfg.single_expert_gate_mode = gm
+    return {"learned": learned, "forced_specialist": forced_no_null, "always_on_unit": always_on_unit}
 
 
 # ==============================================================================
@@ -563,9 +575,11 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, compute_d
                     both = _evaluate_1b_both_modes(moe, eval_sets, device, compute_dtype)
                     ev = both["learned"]
                     ev_forced = both["forced_specialist"]
+                    ev_unit = both["always_on_unit"]
                 else:
                     ev = evaluate_all(moe, eval_sets, device, compute_dtype)
                     ev_forced = None
+                    ev_unit = None
                 pt = {
                     "round": step_num,
                     "dom_ce": ev[args.domain]["ce"],
@@ -579,8 +593,16 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, compute_d
                     pt["forced_dom_ce"] = ev_forced[args.domain]["ce"]
                     pt["forced_dom_ppl"] = ev_forced[args.domain]["ppl"]
                     pt["forced_gen_ce"] = ev_forced["general"]["ce"]
+                if ev_unit is not None:
+                    pt["always_on_unit_dom_ce"] = ev_unit[args.domain]["ce"]
+                    pt["always_on_unit_dom_ppl"] = ev_unit[args.domain]["ppl"]
+                    pt["always_on_unit_gen_ce"] = ev_unit["general"]["ce"]
                 curve.append(pt)
-                forced_s = f" | forced={pt['forced_dom_ppl']} ({pt['forced_dom_ce']:.4f})" if ev_forced else ""
+                forced_s = (
+                    f" | forced={pt['forced_dom_ppl']} unit={pt['always_on_unit_dom_ppl']}"
+                    if (ev_forced and ev_unit)
+                    else ""
+                )
                 print(
                     f"[{tag:30s} r={step_num:2d}/{args.rounds}] {args.domain}: CE={pt['dom_ce']:.4f} (PPL {pt['dom_ppl']}) | "
                     f"gen: CE={pt['gen_ce']:.4f} (null={pt['gen_null_pct']}%){forced_s} | train={pt['train_opt_s']}s wall={pt['total_wall_s']}s",
@@ -666,14 +688,15 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, compute_d
 
     if args.include_outer_arms:
         outer_specs = [
-            ("adamw_fresh_outer_mom_no_ns", "adamw", False, "outer_mom_no_ns"),
-            ("adamw_fresh_outer_muon_ns", "adamw", False, "outer_muon_ns"),
-            ("muon_fresh_outer_mom_no_ns", "muon", False, "outer_mom_no_ns"),
-            ("muon_fresh_outer_muon_ns", "muon", False, "outer_muon_ns"),
-            ("normuon_carried_outer_muon_ns", "normuon", True, "outer_muon_ns"),
+            ("sync_adamw_fresh_outer_muon_ns", "adamw", False, "sync", "outer_muon_ns"),
+            ("adamw_fresh_outer_mom_no_ns", "adamw", False, "async", "outer_mom_no_ns"),
+            ("adamw_fresh_outer_muon_ns", "adamw", False, "async", "outer_muon_ns"),
+            ("muon_fresh_outer_mom_no_ns", "muon", False, "async", "outer_mom_no_ns"),
+            ("muon_fresh_outer_muon_ns", "muon", False, "async", "outer_muon_ns"),
+            ("normuon_carried_outer_muon_ns", "normuon", True, "async", "outer_muon_ns"),
         ]
-        for o_name, mode, use_carry, o_mode in outer_specs:
-            results["outer_arms"][o_name] = _run_one_regime(o_name, mode, use_carry, "async", outer_mode=o_mode)
+        for o_name, mode, use_carry, regime, o_mode in outer_specs:
+            results["outer_arms"][o_name] = _run_one_regime(o_name, mode, use_carry, regime, outer_mode=o_mode)
 
     if "adamw_fresh" in results["lag_gap_summary"] and "muon_fresh" in results["lag_gap_summary"]:
         af = results["lag_gap_summary"]["adamw_fresh"]

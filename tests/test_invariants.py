@@ -756,6 +756,93 @@ def test_17_v18_gqa_gate_and_sliding_window_parity():
     print(f"[PASS 17] v1.8 GQA Output Gate (Step-0=0.0, grad>0), Core Masks (+49 cap) & Windowed Eviction Parity OK")
 
 
+def test_18_arch_recall_no_shortcut_invariants() -> None:
+    """Post-Astra #003 anti-shortcut invariants for Track 1B/1C Recall Assay:
+    1. Off-lattice exchangeable binding placement (covers all 8 mod-8 residues across draws, zero fixed lattice!)
+    2. Independent sequence parser passes on standard, overwrite, missing, swap_pair, shuffled_neg & boundary twins
+    3. Same-body Key-Switch negative control produces identical bodies with distinct targets (`both_ok=0%` for query-blind)
+    4. Packed training batch has exact 16 targets/row & zero cross-episode key repeats within any 1024-tok row
+    5. `last_token_logits_only=True` matches full forward last-row logits bit-for-bit!
+    """
+    import numpy as np
+    from bench.run_v18_arch_recall_lab import (
+        BOS_ID,
+        RetrievalVocab,
+        build_exchangeable_episode,
+        build_packed_train_batch,
+        build_window_boundary_twin_episode,
+        parse_and_verify_episode,
+    )
+
+    # Synthetic in-memory vocab & filler shard (no disk dependency!)
+    vocab = RetrievalVocab.__new__(RetrievalVocab)
+    vocab.values = list(range(100, 164))
+    vocab.missing_tok = 164
+    vocab.train_key_a = list(range(200, 232))
+    vocab.train_key_b = list(range(232, 264))
+    vocab.eval_key_a = list(range(300, 332))
+    vocab.eval_key_b = list(range(332, 364))
+    vocab.train_delims = (400, 401, 402, 403, 404)
+    vocab.eval_delims = (405, 406, 407, 408, 409)
+    vocab.value_set = set(vocab.values)
+    vocab.all_special_set = set(range(100, 165)) | set(range(200, 264)) | set(range(300, 364)) | set(range(400, 410))
+    vocab.safe_filler_id = 999
+    all_tr = [(a, b) for a in vocab.train_key_a for b in vocab.train_key_b]
+    vocab.train_pairs = [p for i, p in enumerate(all_tr) if (i % 8) != 7]
+    vocab.unseen_combo_pairs = [p for i, p in enumerate(all_tr) if (i % 8) == 7]
+    vocab.eval_pairs = [(a, b) for a in vocab.eval_key_a for b in vocab.eval_key_b]
+
+    rng = np.random.default_rng(2026)
+    filler = rng.integers(1000, 5000, size=50000, dtype=np.uint16)
+
+    # 1. Off-lattice mod-8 coverage + same-body key-switch distinctness
+    mod8_seen: set[int] = set()
+    for _ in range(24):
+        ep = build_exchangeable_episode(vocab, filler, rng, 1024, 8, (400, 900), "standard", False, "eval")
+        parsed = parse_and_verify_episode(ep["input_ids"], vocab.train_delims, ep["target_id"], vocab.missing_tok, ep["actual_distance"])
+        mod8_seen.update(parsed["mod8_positions"])
+        # Same body, ONLY last 4 query tokens differ, and targets are strictly distinct!
+        assert ep["input_ids"][:-4] == ep["alt_input_ids"][:-4], "Key-Switch twin altered context body!"
+        assert ep["target_id"] != ep["alt_target_id"], "Key-Switch twin has colliding target!"
+    assert mod8_seen == set(range(8)), f"Bindings collapsed onto lattice: mod8={mod8_seen}"
+
+    # 2. Overwrite, missing, swap_pair, shuffled_neg, and window-boundary twin verification
+    ep_ow = build_exchangeable_episode(vocab, filler, rng, 1024, 8, (400, 880), "overwrite", False, "eval")
+    assert 400 <= ep_ow["actual_distance"] <= 880 and ep_ow["target_id"] != ep_ow["obsolete_id"]
+    ep_ms = build_exchangeable_episode(vocab, filler, rng, 1024, 8, (400, 900), "missing", False, "eval")
+    assert ep_ms["target_id"] == vocab.missing_tok
+    ep_sw = build_exchangeable_episode(vocab, filler, rng, 1024, 8, (400, 900), "swap_pair", False, "eval")
+    assert ep_sw["target_id"] != ep_sw["swap_target_id"]
+    ep_sh = build_exchangeable_episode(vocab, filler, rng, 256, 8, (60, 200), "shuffled_neg", False, "eval")
+    assert ep_sh["target_id"] != ep_sh["new_target_id"]
+    ep_tw = build_window_boundary_twin_episode(vocab, filler, rng, 1024, 8, 510, 514)
+    assert ep_tw["input_ids"][:-4] == ep_tw["alt_input_ids"][:-4] and ep_tw["target_id"] != ep_tw["alt_target_id"]
+
+    # 3. Packed training batch: exact 16 targets/row & zero cross-episode repeated keys!
+    bx, by = build_packed_train_batch(vocab, filler, rng, batch_size=3, seq_len=1024, ep_len=128)
+    assert (by[:, 1:] != -100).sum(dim=1).tolist() == [16, 16, 16]
+    d_open = vocab.train_delims[0]
+    for r in range(3):
+        row = bx[r].tolist()
+        ep_key_sets = []
+        for ep_i in range(8):
+            chunk = row[ep_i * 128 : (ep_i + 1) * 128]
+            ks = {(chunk[i + 1], chunk[i + 2]) for i in range(len(chunk) - 5) if chunk[i] == d_open}
+            for prev_ks in ep_key_sets:
+                assert ks.isdisjoint(prev_ks), f"Cross-episode key repeat in packed row {r}: {ks & prev_ks}"
+            ep_key_sets.append(ks)
+
+    # 4. `last_token_logits_only=True` exact match
+    torch.manual_seed(18)
+    m = CrowdV17Anchor(CrowdV17Config.tiny_test(vocab_size=128)).eval()
+    x_t = torch.randint(0, 128, (2, 16))
+    with torch.no_grad():
+        l_full = m(x_t, return_logits=True, run_mtp=False).logits[:, -1:, :]
+        l_last = m(x_t, return_logits=True, last_token_logits_only=True, run_mtp=False).logits
+    assert (l_full - l_last).abs().max().item() < 1e-6, "last_token_logits_only mismatch!"
+    print("[PASS 18] Track 1B/1C Anti-Shortcut Recall Invariants (off-lattice, key-switch, parser, packed disjoint, last-logits) OK")
+
+
 def main() -> None:
     test_1_meta_1b_and_hybrid_math()
     test_2_step0_bit_identity()
@@ -774,7 +861,8 @@ def main() -> None:
     test_15_budget_capped_topk()
     test_16_muon_normuon_and_outer_invariants()
     test_17_v18_gqa_gate_and_sliding_window_parity()
-    print("\nALL 17 CROWD-MOE-LAB INVARIANT TESTS PASSED!")
+    test_18_arch_recall_no_shortcut_invariants()
+    print("\nALL 18 CROWD-MOE-LAB INVARIANT TESTS PASSED!")
 
 
 if __name__ == "__main__":

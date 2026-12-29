@@ -887,6 +887,7 @@ class CrowdV17Anchor(nn.Module):
         num_loops: int | None = None,
         run_mtp: bool | None = None,
         return_logits: bool = True,
+        last_token_logits_only: bool = False,
         delta_banks: nn.ModuleDict | dict[str, nn.Module] | None = None,
         attn_film_banks: nn.ModuleDict | dict[str, nn.Module] | None = None,
         domain_engram: nn.Module | None = None,
@@ -1026,7 +1027,10 @@ class CrowdV17Anchor(nn.Module):
                 )
                 loss = loss + float(self.config.mtp_weight) * mtp_loss
         elif return_logits:
-            logits = self.lm_head(h_final)
+            if last_token_logits_only:
+                logits = self.lm_head(h_final[:, -1:, :])
+            else:
+                logits = self.lm_head(h_final)
 
         router_aux = torch.stack(aux_losses).mean() if aux_losses else None
         return CrowdV17Output(
