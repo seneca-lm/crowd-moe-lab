@@ -121,8 +121,10 @@ class MuonHybridOptimizer(Optimizer):
                         state["step"] = 0
                         state["momentum_buffer"] = torch.zeros_like(g)
                         if use_normuon and g.ndim in (2, 3):
-                            # Compact 1D per-row variance tracker (almost 0 memory!)
-                            v_shape = (g.shape[0], g.shape[1], 1) if g.ndim == 3 else (g.shape[0], 1)
+                            # Compact 1D per-output-neuron variance tracker:
+                            #   - Standard nn.Linear weight is [out, in] -> reduce over dim -1 -> shape [out, 1]
+                            #   - Batched DeltaExpertBank weight is [E, in, out] -> reduce over dim -2 -> shape [E, 1, out]
+                            v_shape = (g.shape[0], 1, g.shape[2]) if g.ndim == 3 else (g.shape[0], 1)
                             state["row_v"] = torch.zeros(v_shape, device=g.device, dtype=torch.float32)
 
                     state["step"] += 1
@@ -133,8 +135,9 @@ class MuonHybridOptimizer(Optimizer):
                     if upd_in.ndim in (2, 3) and min(upd_in.shape[-2], upd_in.shape[-1]) >= 2:
                         orth = orthogonalize_matrix_or_batched(upd_in, steps=ns_steps, rms_match=True)
                         if use_normuon and "row_v" in state:
-                            # NorMuon: normalize per-neuron row variance while preserving total spectral norm!
-                            row_sq = orth.pow(2).mean(dim=-1, keepdim=True)
+                            # NorMuon: normalize per-output-neuron variance while preserving Frobenius norm!
+                            reduce_dim = -2 if orth.ndim == 3 else -1
+                            row_sq = orth.pow(2).mean(dim=reduce_dim, keepdim=True)
                             rv = state["row_v"]
                             rv.mul_(b2).add_(row_sq, alpha=1.0 - b2)
                             rv_hat = rv / (1.0 - b2 ** state["step"])
@@ -247,34 +250,59 @@ def outer_muon_step(
     warmup_rounds: int = 4,
     device: torch.device | None = None,
 ) -> None:
-    """Server-side Outer-Muon step: orthogonalizes the outer momentum buffer on 2D/3D matrix
-    weights via Newton-Schulz-5 (rescaled to preserve the clean delta Frobenius norm so step scale
-    stays strictly bounded under async staleness!).
+    """Server-side Outer-Muon (or β-matched outer momentum without NS) step.
+
+    Fixes all boundary edge cases audited in tandem:
+      1. Warmup (`step_idx <= warmup_rounds`) disables BOTH outer momentum AND Newton-Schulz.
+      2. Zero/inactive slices (`||d|| <= 1e-8`) are strictly skipped so stale server velocity
+         can NEVER resurrect a zero packet or drift an inactive expert!
+      3. For 3D batched expert tensors `[E, in, out]`, norm check & NS5 run independently per slice!
     """
     for k, d in clean_delta.items():
         if k not in master:
             continue
-        v = vel[k]
-        if step_idx <= warmup_rounds or beta <= 0.0:
-            upd = d
-            v.copy_(d)
-        else:
-            v.mul_(beta).add_(d, alpha=1.0 - beta)
-            upd = d.lerp(v, beta)
-
         is_matrix = (
             use_outer_muon
-            and upd.ndim in (2, 3)
-            and min(upd.shape[-2], upd.shape[-1]) >= 8
+            and step_idx > warmup_rounds
+            and d.ndim in (2, 3)
+            and min(d.shape[-2], d.shape[-1]) >= 8
             and not any(s in k for s in ("router", "alpha", "norm", "embed", "lm_head", "engram"))
         )
-        if is_matrix:
-            d_norm = float(d.norm().item())
-            if d_norm > 1e-8:
-                u_dev = upd.to(device) if device is not None else upd
-                orth = orthogonalize_matrix_or_batched(u_dev, steps=5, rms_match=False).float().cpu()
-                o_norm = float(orth.norm().item()) + 1e-8
-                # Preserve exact clean delta magnitude while flattening stale singular-value spikes!
-                upd = orth * (d_norm / o_norm)
 
-        master[k].add_(upd, alpha=outer_lr)
+        if d.ndim == 3:
+            # Handle each expert slice independently so inactive experts stay strictly bitwise untouched!
+            for e in range(d.shape[0]):
+                de = d[e]
+                de_norm = float(de.norm().item())
+                if de_norm <= 1e-8:
+                    continue
+                ve = vel[k][e]
+                if step_idx <= warmup_rounds or beta <= 0.0:
+                    upd = de
+                    ve.copy_(de)
+                else:
+                    ve.mul_(beta).add_(de, alpha=1.0 - beta)
+                    upd = de.lerp(ve, beta)
+                if is_matrix:
+                    u_dev = upd.to(device) if device is not None else upd
+                    orth = zeropower_via_newtonschulz5(u_dev, steps=5).float().cpu()
+                    o_norm = float(orth.norm().item()) + 1e-8
+                    upd = orth * (de_norm / o_norm)
+                master[k][e].add_(upd, alpha=outer_lr)
+        else:
+            d_norm = float(d.norm().item())
+            if d_norm <= 1e-8:
+                continue
+            v = vel[k]
+            if step_idx <= warmup_rounds or beta <= 0.0:
+                upd = d
+                v.copy_(d)
+            else:
+                v.mul_(beta).add_(d, alpha=1.0 - beta)
+                upd = d.lerp(v, beta)
+            if is_matrix:
+                u_dev = upd.to(device) if device is not None else upd
+                orth = zeropower_via_newtonschulz5(u_dev, steps=5).float().cpu()
+                o_norm = float(orth.norm().item()) + 1e-8
+                upd = orth * (d_norm / o_norm)
+            master[k].add_(upd, alpha=outer_lr)

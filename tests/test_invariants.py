@@ -604,6 +604,50 @@ def test_15_budget_capped_topk():
     print("[PASS 15] Budget-Capped Top-k Gating (max_gate_sum) OK")
 
 
+def test_16_muon_normuon_and_outer_invariants():
+    """Verifies Astra-audited Muon/NorMuon invariants:
+      1. Exact transpose-equivalence between nn.Linear [out, in] and DeltaExpert [1, in, out] under NorMuon
+         with two non-proportional rectangular gradients!
+      2. Zero-packet / inactive-slice immutability under `outer_muon_step` even when server velocity != 0!
+      3. Warmup bypasses both momentum AND Newton-Schulz.
+    """
+    from crowd_moe.muon import MuonHybridOptimizer, outer_muon_step
+
+    torch.manual_seed(808)
+    w_lin = nn.Parameter(torch.randn(16, 48))
+    w_exp = nn.Parameter(w_lin.detach().T.unsqueeze(0).clone())  # [1, 48, 16]
+
+    opt_lin = MuonHybridOptimizer([{"params": [w_lin], "use_muon": True, "normuon": True, "lr": 1e-2, "weight_decay": 0.01}])
+    opt_exp = MuonHybridOptimizer([{"params": [w_exp], "use_muon": True, "normuon": True, "lr": 1e-2, "weight_decay": 0.01}])
+
+    # Two non-proportional rectangular gradients
+    for step_g in (torch.randn(16, 48), torch.randn(16, 48) * torch.linspace(0.5, 3.0, 16).unsqueeze(1)):
+        w_lin.grad = step_g.clone()
+        w_exp.grad = step_g.T.unsqueeze(0).clone()
+        opt_lin.step()
+        opt_exp.step()
+
+    diff_t = (w_lin.detach() - w_exp.detach()[0].T).abs().max().item()
+    assert diff_t < 1e-5, f"NorMuon Linear-vs-Expert transpose-equivalence failed! diff={diff_t}"
+
+    # Verify zero-packet / inactive slice immutability under outer_muon_step even with nonzero velocity!
+    master = {"core_0.gate_proj": torch.randn(2, 16, 32)}
+    vel = {"core_0.gate_proj": torch.randn(2, 16, 32) * 0.5}  # non-zero velocity on both experts!
+    before_e1 = master["core_0.gate_proj"][1].clone()
+    clean_d = {"core_0.gate_proj": torch.zeros(2, 16, 32)}
+    clean_d["core_0.gate_proj"][0] = torch.randn(16, 32) * 0.05  # only expert 0 active!
+    outer_muon_step(master, vel, clean_d, outer_lr=0.75, beta=0.5, use_outer_muon=True, step_idx=6, warmup_rounds=4)
+    assert (master["core_0.gate_proj"][1] - before_e1).abs().max().item() == 0.0, "Inactive expert slice drifted!"
+
+    # Verify warmup bypasses NS5 (master moves purely by outer_lr * clean_d)
+    m2 = {"core_0.gate_proj": torch.zeros(1, 16, 32)}
+    v2 = {"core_0.gate_proj": torch.zeros(1, 16, 32)}
+    d2 = {"core_0.gate_proj": torch.randn(1, 16, 32) * 0.05}
+    outer_muon_step(m2, v2, d2, outer_lr=0.75, beta=0.5, use_outer_muon=True, step_idx=2, warmup_rounds=4)
+    assert (m2["core_0.gate_proj"] - 0.75 * d2["core_0.gate_proj"]).abs().max().item() < 1e-6, "Warmup did not bypass NS5!"
+    print(f"[PASS 16] NorMuon Linear-vs-Expert Transpose Parity ({diff_t:.2e}) & Outer-Muon Zero-Packet Guard OK")
+
+
 def main() -> None:
     test_1_meta_1b_and_hybrid_math()
     test_2_step0_bit_identity()
@@ -620,7 +664,8 @@ def main() -> None:
     test_13_sota_sidecars_identity_and_cache_parity()
     test_14_int8_int4_quantization_roundtrip()
     test_15_budget_capped_topk()
-    print("\nALL 15 CROWD-MOE-LAB INVARIANT TESTS PASSED!")
+    test_16_muon_normuon_and_outer_invariants()
+    print("\nALL 16 CROWD-MOE-LAB INVARIANT TESTS PASSED!")
 
 
 if __name__ == "__main__":
