@@ -1018,12 +1018,18 @@ def evaluate_transfer_suite(
     use_amp = device.type == "cuda" and compute_dtype in (torch.bfloat16, torch.float16)
     out_summary: dict[str, Any] = {}
 
-    def _predict_last(seq: list[int]) -> tuple[int, torch.Tensor]:
+    def _predict_last(seq: list[int]) -> tuple[int, torch.Tensor, bool]:
         x = torch.tensor([seq], dtype=torch.long, device=device)
         with torch.autocast(device_type=device.type, dtype=compute_dtype, enabled=use_amp):
             out = model(x, return_logits=True, last_token_logits_only=True, run_mtp=False)
         logits_last = out.logits[0, -1].float()
-        return int(logits_last.argmax().item()), F.log_softmax(logits_last, dim=-1)
+        fell_back = False
+        if not bool(torch.isfinite(logits_last).all().item()):
+            fell_back = True
+            with torch.autocast(device_type=device.type, dtype=compute_dtype, enabled=False):
+                out = model(x, return_logits=True, last_token_logits_only=True, run_mtp=False)
+            logits_last = out.logits[0, -1].float()
+        return int(logits_last.argmax().item()), F.log_softmax(logits_last, dim=-1), fell_back
 
     for cname, episodes in suite.items():
         if not episodes:
@@ -1041,6 +1047,7 @@ def evaluate_transfer_suite(
         comp_switch_a_hits: list[float] = []
         comp_switch_b_hits: list[float] = []
         comp_mean_nlls: list[float] = []
+        bf16_nan_fallbacks = 0
 
         for ep in episodes:
             if ep.get("is_comp_2x2"):
@@ -1048,7 +1055,8 @@ def evaluate_transfer_suite(
                 hits4 = []
                 nlls4 = []
                 for q in qs:
-                    p_q, lp_q = _predict_last(q["input_ids"])
+                    p_q, lp_q, fb = _predict_last(q["input_ids"])
+                    bf16_nan_fallbacks += int(fb)
                     t_q = int(q["target_id"])
                     hits4.append(1.0 if p_q == t_q else 0.0)
                     nlls4.append(float(-lp_q[t_q].item()))
@@ -1062,7 +1070,8 @@ def evaluate_transfer_suite(
                 continue
 
             tgt = int(ep["target_id"])
-            pred, lp = _predict_last(ep["input_ids"])
+            pred, lp, fb = _predict_last(ep["input_ids"])
+            bf16_nan_fallbacks += int(fb)
             em_hits.append(1.0 if pred == tgt else 0.0)
             nlls.append(float(-lp[tgt].item()))
             if "last_binding_val" in ep:
@@ -1074,11 +1083,13 @@ def evaluate_transfer_suite(
             if "new_target_id" in ep:
                 shuf_new_hits.append(1.0 if pred == int(ep["new_target_id"]) else 0.0)
             if "swap_input_ids" in ep:
-                pred_b, _ = _predict_last(ep["swap_input_ids"])
+                pred_b, _, fb_b = _predict_last(ep["swap_input_ids"])
+                bf16_nan_fallbacks += int(fb_b)
                 tgt_b = int(ep["swap_target_id"])
                 swap_both_ok.append(1.0 if (pred == tgt and pred_b == tgt_b) else 0.0)
             if "alt_input_ids" in ep:
-                pred_alt, _ = _predict_last(ep["alt_input_ids"])
+                pred_alt, _, fb_a = _predict_last(ep["alt_input_ids"])
+                bf16_nan_fallbacks += int(fb_a)
                 tgt_alt = int(ep["alt_target_id"])
                 ks_alt_hits.append(1.0 if pred_alt == tgt_alt else 0.0)
                 ks_both_ok.append(1.0 if (pred == tgt and pred_alt == tgt_alt) else 0.0)
@@ -1086,6 +1097,7 @@ def evaluate_transfer_suite(
         k_vis = int(episodes[0].get("num_keys", 8))
         entry: dict[str, Any] = {
             "n": len(episodes),
+            "bf16_nan_fallbacks": bf16_nan_fallbacks,
             "exact_match_pct": round(100.0 * float(np.mean(em_hits)), 2),
             "answer_nll": round(float(np.mean(nlls)), 4),
             "last_binding_baseline_pct": round(100.0 * float(np.mean(last_bind_baseline)), 2) if last_bind_baseline else None,
