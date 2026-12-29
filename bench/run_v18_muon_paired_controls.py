@@ -668,6 +668,8 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, compute_d
         outer_specs = [
             ("adamw_fresh_outer_mom_no_ns", "adamw", False, "outer_mom_no_ns"),
             ("adamw_fresh_outer_muon_ns", "adamw", False, "outer_muon_ns"),
+            ("muon_fresh_outer_mom_no_ns", "muon", False, "outer_mom_no_ns"),
+            ("muon_fresh_outer_muon_ns", "muon", False, "outer_muon_ns"),
             ("normuon_carried_outer_muon_ns", "normuon", True, "outer_muon_ns"),
         ]
         for o_name, mode, use_carry, o_mode in outer_specs:
