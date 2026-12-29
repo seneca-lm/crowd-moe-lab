@@ -768,13 +768,15 @@ def test_18_arch_recall_no_shortcut_invariants() -> None:
     from bench.run_v18_arch_recall_lab import (
         BOS_ID,
         RetrievalVocab,
+        build_compositional_2x2_episode,
         build_exchangeable_episode,
         build_packed_train_batch,
         build_window_boundary_twin_episode,
+        compute_eval_manifest_hash,
         parse_and_verify_episode,
     )
 
-    # Synthetic in-memory vocab & filler shard (no disk dependency!)
+    # Synthetic in-memory vocab & filler shard (testing REAL 4-regular split helper!)
     vocab = RetrievalVocab.__new__(RetrievalVocab)
     vocab.values = list(range(100, 164))
     vocab.missing_tok = 164
@@ -787,10 +789,17 @@ def test_18_arch_recall_no_shortcut_invariants() -> None:
     vocab.value_set = set(vocab.values)
     vocab.all_special_set = set(range(100, 165)) | set(range(200, 264)) | set(range(300, 364)) | set(range(400, 410))
     vocab.safe_filler_id = 999
-    all_tr = [(a, b) for a in vocab.train_key_a for b in vocab.train_key_b]
-    vocab.train_pairs = [p for i, p in enumerate(all_tr) if (i % 8) != 7]
-    vocab.unseen_combo_pairs = [p for i, p in enumerate(all_tr) if (i % 8) == 7]
+    vocab.train_pairs, vocab.unseen_combo_pairs = RetrievalVocab.build_balanced_4regular_split(
+        vocab.train_key_a, vocab.train_key_b, seed=7777
+    )
     vocab.eval_pairs = [(a, b) for a in vocab.eval_key_a for b in vocab.eval_key_b]
+    # Verify exact 28/4 degree on EVERY component in both sides!
+    for a in vocab.train_key_a:
+        assert sum(1 for x, _ in vocab.train_pairs if x == a) == 28
+        assert sum(1 for x, _ in vocab.unseen_combo_pairs if x == a) == 4
+    for b in vocab.train_key_b:
+        assert sum(1 for _, y in vocab.train_pairs if y == b) == 28
+        assert sum(1 for _, y in vocab.unseen_combo_pairs if y == b) == 4
 
     rng = np.random.default_rng(2026)
     filler = rng.integers(1000, 5000, size=50000, dtype=np.uint16)
@@ -818,6 +827,27 @@ def test_18_arch_recall_no_shortcut_invariants() -> None:
     for d_in, d_out in ((508, 518), (509, 519), (510, 520), (511, 521), (502, 512), (504, 514)):
         ep_tw = build_window_boundary_twin_episode(vocab, filler, rng, 1024, 8, d_in, d_out)
         assert ep_tw["input_ids"][:-4] == ep_tw["alt_input_ids"][:-4] and ep_tw["target_id"] != ep_tw["alt_target_id"]
+
+    # 2b. Astra idea_003: 2x2 Compositional Grid & Missing-Corner relational absence + Manifest 1-token falsifier!
+    ep_c2 = build_compositional_2x2_episode(vocab, filler, rng, 1024, 8, (300, 920), missing_corner=False)
+    qs4 = ep_c2["comp_queries"]
+    assert len(qs4) == 4
+    assert all(q["input_ids"][:-4] == qs4[0]["input_ids"][:-4] for q in qs4), "2x2 grid must share identical body!"
+    assert len({q["target_id"] for q in qs4}) == 4, "2x2 grid must have 4 distinct values!"
+    ep_mc = build_compositional_2x2_episode(vocab, filler, rng, 1024, 8, (300, 920), missing_corner=True)
+    assert ep_mc["target_id"] == vocab.missing_tok
+    qa_mc, qb_mc = ep_mc["input_ids"][-3], ep_mc["input_ids"][-2]
+    assert qa_mc in ep_mc["input_ids"][:-4] and qb_mc in ep_mc["input_ids"][:-4], "Missing-corner must keep both components in body!"
+
+    # Manifest falsifier: editing a single token in alt_input_ids OR ctrl_ids MUST change SHA-256!
+    ep_ref = build_exchangeable_episode(vocab, filler, rng, 256, 8, (60, 200), "standard", False, "eval")
+    ep_mut = {**ep_ref, "alt_input_ids": list(ep_ref["alt_input_ids"])}
+    ep_mut["alt_input_ids"][10] ^= 1
+    pr_ref = [{"doc_id": 0, "orig_ids": [1, 2, 3], "swap_ids": [1, 4, 3], "ctrl_ids": [1, 2, 5], "p1": 0, "p2": 2, "target_pair": [1, 2]}]
+    pr_mut = [{"doc_id": 0, "orig_ids": [1, 2, 3], "swap_ids": [1, 4, 3], "ctrl_ids": [1, 2, 6], "p1": 0, "p2": 2, "target_pair": [1, 2]}]
+    h0 = compute_eval_manifest_hash({"a": [ep_ref]}, {}, pr_ref)
+    assert compute_eval_manifest_hash({"a": [ep_mut]}, {}, pr_ref) != h0, "Manifest hash missed alt_input_ids edit!"
+    assert compute_eval_manifest_hash({"a": [ep_ref]}, {}, pr_mut) != h0, "Manifest hash missed code ctrl_ids edit!"
 
     # 3. Packed training batch: exact 16 targets/row & zero cross-episode repeated keys!
     bx, by = build_packed_train_batch(vocab, filler, rng, batch_size=3, seq_len=1024, ep_len=128)

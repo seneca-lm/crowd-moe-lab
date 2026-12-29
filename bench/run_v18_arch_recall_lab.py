@@ -121,13 +121,50 @@ class RetrievalVocab:
         self.safe_filler_id: int = pool[203]
         assert self.safe_filler_id < BOS_ID and self.safe_filler_id not in self.all_special_set
 
-        # Partition 1024 familiar-component pairs into 896 train pairs & 128 held-out unseen-combo pairs!
-        all_train_pairs = [(a, b) for a in self.train_key_a for b in self.train_key_b]
-        self.train_pairs: list[tuple[int, int]] = [p for i, p in enumerate(all_train_pairs) if (i % 8) != 7]
-        self.unseen_combo_pairs: list[tuple[int, int]] = [p for i, p in enumerate(all_train_pairs) if (i % 8) == 7]
+        # Balanced 4-regular holdout on the 32x32 grid (Post-Astra idea_003!):
+        # Every A component & every B component appears with EXACT degree 28 in train and EXACT degree 4 in holdout!
+        self.train_pairs, self.unseen_combo_pairs = self.build_balanced_4regular_split(
+            self.train_key_a, self.train_key_b, seed=7777
+        )
         self.eval_pairs: list[tuple[int, int]] = [(a, b) for a in self.eval_key_a for b in self.eval_key_b]
-        assert set(self.train_pairs).isdisjoint(self.unseen_combo_pairs)
-        assert set(self.train_pairs).isdisjoint(self.eval_pairs)
+
+    @staticmethod
+    def build_balanced_4regular_split(
+        key_a: list[int],
+        key_b: list[int],
+        seed: int = 7777,
+    ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+        """Partition `|A| x |B|` (32x32) into 896 train pairs and 128 unseen-combo pairs so EVERY
+        `a in A` and EVERY `b in B` has exact degree 28 in train and exact degree 4 in holdout!"""
+        n_a, n_b = len(key_a), len(key_b)
+        assert n_a == 32 and n_b == 32
+        rng = np.random.default_rng(seed)
+        perm_a = rng.permutation(n_a).tolist()
+        perm_b = rng.permutation(n_b).tolist()
+        holdout_diffs = {0, 7, 15, 23}  # 4 distinct cyclic diagonals mod 32 -> exact 4-regular bipartite graph!
+        train_pairs: list[tuple[int, int]] = []
+        holdout_pairs: list[tuple[int, int]] = []
+        deg_a_tr = [0] * n_a
+        deg_b_tr = [0] * n_b
+        deg_a_ho = [0] * n_a
+        deg_b_ho = [0] * n_b
+        for ia in range(n_a):
+            for ib in range(n_b):
+                pair = (key_a[perm_a[ia]], key_b[perm_b[ib]])
+                if ((ib - ia) % 32) in holdout_diffs:
+                    holdout_pairs.append(pair)
+                    deg_a_ho[ia] += 1
+                    deg_b_ho[ib] += 1
+                else:
+                    train_pairs.append(pair)
+                    deg_a_tr[ia] += 1
+                    deg_b_tr[ib] += 1
+        assert len(train_pairs) == 896 and len(holdout_pairs) == 128
+        assert all(d == 28 for d in deg_a_tr) and all(d == 28 for d in deg_b_tr)
+        assert all(d == 4 for d in deg_a_ho) and all(d == 4 for d in deg_b_ho)
+        assert set(train_pairs).isdisjoint(holdout_pairs)
+        assert len(set(train_pairs) | set(holdout_pairs)) == 1024
+        return train_pairs, holdout_pairs
 
     def sample_keys(self, rng: np.random.Generator, k: int, split: str) -> list[tuple[int, int]]:
         if split == "train":
@@ -605,6 +642,98 @@ def build_window_boundary_twin_episode(
     }
 
 
+def build_compositional_2x2_episode(
+    vocab: RetrievalVocab,
+    filler_mm: np.memmap,
+    rng: np.random.Generator,
+    seq_len: int,
+    num_keys: int,
+    dist_range: tuple[int, int],
+    missing_corner: bool = False,
+) -> dict[str, Any]:
+    """Post-Astra idea_003 Compositional 2x2 Grid Challenge (anti-half-key shortcut!):
+      - Places 4 bindings `(a,b), (a,b'), (a',b), (a',b')` with 4 DISTINCT random values plus
+        `num_keys - 4` distractors at exchangeable off-lattice positions!
+      - If `missing_corner=False`: emits ALL 4 queries on the IDENTICAL context body in 4 forwards;
+        any deterministic half-key reader (matching only A or only B) scores EXACTLY 0% `all4_em`!
+      - If `missing_corner=True`: omits `(a', b')` while KEEPING `(a,b), (a,b'), (a',b)` so BOTH
+        components `a'` and `b'` appear in context, and queries `(a', b')` expecting `missing_tok`!
+    """
+    delims = vocab.train_delims
+    d_open, d_eq, d_end, q_open, q_eq = delims
+    body_len = seq_len - 4
+    bind_len = 6
+    d_lo, d_hi = dist_range
+    n_grid = 3 if missing_corner else 4
+    n_slots = num_keys - (1 if missing_corner else 0)
+
+    # Sample `n_slots` exchangeable off-lattice positions where at least `n_grid` fall in `dist_range`!
+    positions: list[int] = []
+    grid_slot_idxs: list[int] = []
+    for _ in range(500):
+        cand = _sample_exchangeable_positions(rng, 1, body_len, n_slots, bind_len=bind_len, min_gap=1)
+        elig = [i for i, pos in enumerate(cand) if d_lo <= (seq_len - 1) - (pos + 4) <= d_hi]
+        if len(elig) >= n_grid:
+            positions = cand
+            grid_slot_idxs = rng.choice(elig, size=n_grid, replace=False).tolist()
+            break
+    assert positions and len(grid_slot_idxs) == n_grid
+
+    # Pick 2 distinct A components & 2 distinct B components from eval pool
+    a_pair = rng.choice(vocab.eval_key_a, size=2, replace=False).tolist()
+    b_pair = rng.choice(vocab.eval_key_b, size=2, replace=False).tolist()
+    a0, a1 = int(a_pair[0]), int(a_pair[1])
+    b0, b1 = int(b_pair[0]), int(b_pair[1])
+    corners = [(a0, b0), (a0, b1), (a1, b0), (a1, b1)]
+    corner_set = set(corners)
+
+    # Sample remaining distractor keys disjoint from all 4 corners
+    dist_pool = [p for p in vocab.eval_pairs if p not in corner_set]
+    n_dist = n_slots - n_grid
+    dist_idxs = rng.choice(len(dist_pool), size=n_dist, replace=False).tolist()
+    dist_keys = [dist_pool[i] for i in dist_idxs]
+
+    vals = rng.choice(vocab.values, size=n_slots, replace=False).tolist()
+    body = _sample_clean_filler(filler_mm, rng, body_len, vocab.all_special_set, vocab.safe_filler_id)
+    body[0] = EOS_ID
+
+    other_slots = [i for i in range(n_slots) if i not in set(grid_slot_idxs)]
+    active_corners = corners[:3] if missing_corner else corners
+    corner_vals: dict[tuple[int, int], int] = {}
+    for idx_c, (sl, kp) in enumerate(zip(grid_slot_idxs, active_corners)):
+        body[positions[sl] : positions[sl] + 6] = [d_open, kp[0], kp[1], d_eq, vals[idx_c], d_end]
+        corner_vals[kp] = vals[idx_c]
+    for idx_d, (sl, kp) in enumerate(zip(other_slots, dist_keys)):
+        body[positions[sl] : positions[sl] + 6] = [d_open, kp[0], kp[1], d_eq, vals[n_grid + idx_d], d_end]
+
+    if missing_corner:
+        miss_k = corners[3]  # (a1, b1) — both a1 and b1 are bound elsewhere in body!
+        seq = body + [q_open, miss_k[0], miss_k[1], q_eq]
+        parsed = parse_and_verify_episode(seq, delims, vocab.missing_tok, vocab.missing_tok)
+        return {
+            "input_ids": seq,
+            "target_id": vocab.missing_tok,
+            "last_binding_val": parsed["last_binding_val"],
+            "num_keys": n_slots,
+            "is_missing_corner": True,
+        }
+
+    # Emit ALL 4 corner queries on the IDENTICAL body!
+    comp_queries: list[dict[str, Any]] = []
+    for kp in corners:
+        q_seq = body + [q_open, kp[0], kp[1], q_eq]
+        v_ans = corner_vals[kp]
+        parse_and_verify_episode(q_seq, delims, v_ans, vocab.missing_tok)
+        comp_queries.append({"input_ids": q_seq, "target_id": v_ans})
+    return {
+        "input_ids": comp_queries[0]["input_ids"],
+        "target_id": comp_queries[0]["target_id"],
+        "comp_queries": comp_queries,  # order: (a0,b0), (a0,b1), (a1,b0), (a1,b1)
+        "num_keys": n_slots,
+        "is_comp_2x2": True,
+    }
+
+
 def verify_curriculum_causality_and_labels(
     vocab: RetrievalVocab,
     filler_mm: np.memmap,
@@ -899,8 +1028,30 @@ def evaluate_transfer_suite(
         ks_both_ok: list[float] = []
         shuf_new_hits: list[float] = []
         last_bind_baseline: list[float] = []
+        comp_all4_hits: list[float] = []
+        comp_switch_a_hits: list[float] = []
+        comp_switch_b_hits: list[float] = []
+        comp_mean_nlls: list[float] = []
 
         for ep in episodes:
+            if ep.get("is_comp_2x2"):
+                qs = ep["comp_queries"]
+                hits4 = []
+                nlls4 = []
+                for q in qs:
+                    p_q, lp_q = _predict_last(q["input_ids"])
+                    t_q = int(q["target_id"])
+                    hits4.append(1.0 if p_q == t_q else 0.0)
+                    nlls4.append(float(-lp_q[t_q].item()))
+                em_hits.append(float(np.mean(hits4)))
+                nlls.append(float(np.mean(nlls4)))
+                comp_all4_hits.append(1.0 if all(h == 1.0 for h in hits4) else 0.0)
+                # (a0,b0)&(a1,b0) tests switching A; (a0,b0)&(a0,b1) tests switching B!
+                comp_switch_a_hits.append(1.0 if (hits4[0] == 1.0 and hits4[2] == 1.0) else 0.0)
+                comp_switch_b_hits.append(1.0 if (hits4[0] == 1.0 and hits4[1] == 1.0) else 0.0)
+                comp_mean_nlls.append(float(np.mean(nlls4)))
+                continue
+
             tgt = int(ep["target_id"])
             pred, lp = _predict_last(ep["input_ids"])
             em_hits.append(1.0 if pred == tgt else 0.0)
@@ -943,6 +1094,11 @@ def evaluate_transfer_suite(
         if shuf_new_hits:
             entry["shuffled_old_target_em_pct"] = entry["exact_match_pct"]
             entry["shuffled_new_target_em_pct"] = round(100.0 * float(np.mean(shuf_new_hits)), 2)
+        if comp_all4_hits:
+            entry["comp_all4_em_pct"] = round(100.0 * float(np.mean(comp_all4_hits)), 2)
+            entry["comp_switch_a_both_pct"] = round(100.0 * float(np.mean(comp_switch_a_hits)), 2)
+            entry["comp_switch_b_both_pct"] = round(100.0 * float(np.mean(comp_switch_b_hits)), 2)
+            entry["per_ctx_comp_all4"] = comp_all4_hits
         if ks_both_ok:
             if episodes[0].get("is_boundary_twin"):
                 entry["in_window_em_pct"] = entry["exact_match_pct"]
@@ -980,17 +1136,18 @@ def compute_eval_manifest_hash(
     transfer_suite: dict[str, list[dict[str, Any]]],
     code_probes: list[dict[str, Any]],
 ) -> str:
-    """Deterministic SHA-256 over ALL eval inputs & targets so split-GPU shards prove identical manifests!"""
+    """Complete canonical SHA-256 over ALL eval inputs, alternate/swap/comp sequences, targets,
+    obsolete/new labels, and full `orig_ids / swap_ids / ctrl_ids` of code probes (Astra idea_003!)."""
     h = hashlib.sha256()
     for sname, suite in [("dev", dev_suite), ("transfer", transfer_suite)]:
         h.update(sname.encode())
         for cname in sorted(suite.keys()):
             h.update(cname.encode())
             for ep in suite[cname]:
-                h.update(json.dumps([ep["input_ids"], ep["target_id"], ep.get("alt_target_id")], separators=(",", ":")).encode())
+                h.update(json.dumps(ep, sort_keys=True, separators=(",", ":")).encode())
     h.update(b"code_probes")
     for pr in code_probes:
-        h.update(json.dumps([pr["doc_id"], pr["p1"], pr["p2"], pr["target_pair"]], separators=(",", ":")).encode())
+        h.update(json.dumps(pr, sort_keys=True, separators=(",", ":")).encode())
     return h.hexdigest()
 
 
@@ -1153,22 +1310,29 @@ def compute_paired_bootstrap_table(arms: dict[str, Any]) -> dict[str, Any]:
 
 
 def run_merge_mode(args: argparse.Namespace) -> None:
-    """Verifies identical `eval_manifest_sha256` across split-GPU shard dirs, merges arms & writes paired CIs!"""
+    """Verifies identical `eval_manifest_sha256` AND identical training hyperparameters across split-GPU
+    shard dirs, strictly rejects duplicate arms, merges arms & writes paired bootstrap CIs!"""
     assert len(args.merge_dirs) >= 1, "Pass --merge-dirs <dir1> <dir2> ..."
+    common_keys = ("data_dir", "total_tokens", "synth_period", "batch_size", "grad_accum", "seq_len", "optimizer", "muon_lr", "adam_lr", "engram_lr", "seed")
     merged: dict[str, Any] | None = None
     manifest_hash = None
+    ref_cfg: dict[str, Any] | None = None
     for d in args.merge_dirs:
         p = Path(d) / "results.json"
         data = json.loads(p.read_text(encoding="utf-8"))
         mh = data.get("eval_manifest_sha256")
+        cfg_sub = {k: data.get("config", {}).get(k) for k in common_keys}
         if manifest_hash is None:
             manifest_hash = mh
+            ref_cfg = cfg_sub
             merged = dict(data)
             merged["arms"] = dict(data["arms"])
             merged["merged_from"] = [str(p)]
         else:
             assert mh == manifest_hash, f"Manifest mismatch between shards: {mh} != {manifest_hash} in {p}"
+            assert cfg_sub == ref_cfg, f"Training config mismatch in {p}: {cfg_sub} != {ref_cfg}"
             for k, v in data["arms"].items():
+                assert k not in merged["arms"], f"Conflicting duplicate arm '{k}' in {p}!"
                 merged["arms"][k] = v
             merged["merged_from"].append(str(p))
     assert merged is not None
@@ -1210,6 +1374,7 @@ def main() -> None:
         "dev_8k_mid1024_unseen_combo": [build_exchangeable_episode(vocab, filler_val_mm, eval_rng, 1024, 8, (400, 900), "standard", False, "unseen_combo") for _ in range(args.eval_contexts)],
         "dev_8k_mid1024_unseen_comp": [build_exchangeable_episode(vocab, filler_val_mm, eval_rng, 1024, 8, (400, 900), "standard", False, "eval") for _ in range(args.eval_contexts)],
         "dev_8k_mid1024_unseen_delim": [build_exchangeable_episode(vocab, filler_val_mm, eval_rng, 1024, 8, (400, 900), "standard", True, "eval") for _ in range(args.eval_contexts)],
+        "dev_8k_comp_2x2": [build_compositional_2x2_episode(vocab, filler_val_mm, eval_rng, 512, 8, (80, 440), missing_corner=False) for _ in range(min(32, args.eval_contexts))],
         "dev_8k_shuffled_neg": [build_exchangeable_episode(vocab, filler_val_mm, eval_rng, 256, 8, (60, 200), "shuffled_neg", False, "eval") for _ in range(args.eval_contexts)],
     }
     transfer_suite = {
@@ -1226,6 +1391,8 @@ def main() -> None:
         "L1024_K32_far_broad": [build_exchangeable_episode(vocab, filler_val_mm, eval_rng, 1024, 32, (600, 960), "standard", False, "eval") for _ in range(args.eval_contexts)],
         "L1024_K8_overwrite": [build_exchangeable_episode(vocab, filler_val_mm, eval_rng, 1024, 8, (400, 880), "overwrite", False, "eval") for _ in range(args.eval_contexts)],
         "L1024_K8_missing": [build_exchangeable_episode(vocab, filler_val_mm, eval_rng, 1024, 8, (400, 900), "missing", False, "eval") for _ in range(args.eval_contexts)],
+        "L1024_K8_comp_2x2": [build_compositional_2x2_episode(vocab, filler_val_mm, eval_rng, 1024, 8, (300, 920), missing_corner=False) for _ in range(min(48, args.eval_contexts))],
+        "L1024_K8_missing_corner": [build_compositional_2x2_episode(vocab, filler_val_mm, eval_rng, 1024, 8, (300, 920), missing_corner=True) for _ in range(min(48, args.eval_contexts))],
         "L1024_K8_swap_pair": [build_exchangeable_episode(vocab, filler_val_mm, eval_rng, 1024, 8, (400, 900), "swap_pair", False, "eval") for _ in range(args.eval_contexts)],
         "L1024_K8_shuffled_neg": [build_exchangeable_episode(vocab, filler_val_mm, eval_rng, 1024, 8, (400, 900), "shuffled_neg", False, "eval") for _ in range(args.eval_contexts)],
         # PRIMARY PRE-REGISTERED ENDPOINT (Exchangeable Broad 4k Bin + Same-Body Key-Switch!) + 8k Extrapolation!
@@ -1421,6 +1588,7 @@ def main() -> None:
                 f"1k_comp={dev_res['dev_8k_mid1024_unseen_comp']['exact_match_pct']}% "
                 f"(ks={dev_res['dev_8k_mid1024_unseen_comp']['key_switch_both_ok_pct']}%) | "
                 f"1k_delim={dev_res['dev_8k_mid1024_unseen_delim']['exact_match_pct']}% | "
+                f"comp2x2_all4={dev_res['dev_8k_comp_2x2']['comp_all4_em_pct']}% | "
                 f"shuf_old={dev_res['dev_8k_shuffled_neg']['shuffled_old_target_em_pct']}% / "
                 f"shuf_new={dev_res['dev_8k_shuffled_neg']['shuffled_new_target_em_pct']}%",
                 flush=True,

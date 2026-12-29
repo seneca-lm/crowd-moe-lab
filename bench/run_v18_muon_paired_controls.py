@@ -362,12 +362,19 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, compute_d
     p_to_name = {p: n for n, p in moe.delta_banks.named_parameters()}
     use_amp = device.type == "cuda" and compute_dtype in (torch.bfloat16, torch.float16)
 
-    def _build_opt(mode: str, cur_adam_lr: float, cur_muon_lr: float, wd_override: float | None = None) -> MuonHybridOptimizer:
+    def _build_opt(
+        mode: str,
+        cur_adam_lr: float,
+        cur_muon_lr: float,
+        wd_override: float | None = None,
+        matrix_adam_lr: float | None = None,
+    ) -> MuonHybridOptimizer:
         base_wd = 0.01 if wd_override is None else wd_override
-        eff_wd = (base_wd * (cur_adam_lr / max(1e-12, cur_muon_lr))) if (args.match_shrinkage and mode != "adamw") else base_wd
+        mat_lr = (cur_adam_lr if matrix_adam_lr is None else matrix_adam_lr) if mode == "adamw" else cur_muon_lr
+        eff_wd = (base_wd * (cur_adam_lr / max(1e-12, mat_lr))) if args.match_shrinkage else base_wd
         groups = build_muon_groups_for_moe(
             moe,
-            muon_lr=(cur_adam_lr if mode == "adamw" else cur_muon_lr),
+            muon_lr=mat_lr,
             gate_lr=cur_adam_lr * 1.5,
             router_lr=cur_adam_lr * 3.0,
             weight_decay=eff_wd,
@@ -388,10 +395,11 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, compute_d
         carry_in: dict[str, dict[str, Any]] | None,
         save_carry_to: dict[str, dict[str, Any]] | None,
         wd_override: float | None = None,
+        matrix_adam_lr: float | None = None,
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], float, float]:
         _load_delta_params(moe, base_w)
         post_load_w = _extract_delta_params(moe)
-        opt = _build_opt(mode, cur_adam_lr, cur_muon_lr, wd_override=wd_override)
+        opt = _build_opt(mode, cur_adam_lr, cur_muon_lr, wd_override=wd_override, matrix_adam_lr=matrix_adam_lr)
         if carry_in is not None:
             _load_opt_carry(opt, p_to_name, carry_in, m_decay=args.m_decay)
         torch.manual_seed(rng_seed)
@@ -491,7 +499,9 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, compute_d
             eff_lag = 0 if regime == "sync" else (sched_lag if regime == "fresh_damped" else (r_idx - co))
             prog = r_idx / max(1, args.rounds)
             decay = 0.25 + 0.75 * 0.5 * (1.0 + math.cos(math.pi * prog))
-            cur_adam_lr = args.adam_lr * decay * (lr_mult if mode == "adamw" else 1.0)
+            # Matrix-only LR bracketing (Post-Astra idea_004!): keep router/alpha LRs & matrix shrinkage (ηλ) fixed!
+            cur_adam_lr = args.adam_lr * decay
+            cur_matrix_adam_lr = cur_adam_lr * (lr_mult if mode == "adamw" else 1.0)
             cur_muon_lr = args.muon_lr * decay * (lr_mult if mode != "adamw" else 1.0)
 
             base_w = history[co]
@@ -504,6 +514,7 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, compute_d
                 base_w, mode, cur_adam_lr, cur_muon_lr, round_batches[r_idx], rng_seed,
                 carries[wid] if carries is not None else None,
                 carries[wid] if carries is not None else None,
+                matrix_adam_lr=cur_matrix_adam_lr,
             )
             train_opt_s += step_train_s
 
@@ -520,6 +531,7 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, compute_d
                 fresh_delta, _, _, _ = _run_local_steps(
                     master, mode, cur_adam_lr, cur_muon_lr, round_batches[r_idx], rng_seed,
                     carry_snap, None,  # does NOT mutate live worker carry!
+                    matrix_adam_lr=cur_matrix_adam_lr,
                 )
                 cos_sf, ratio_sf, n_act = _pooled_cos_and_ratio(delta_clean, fresh_delta)
                 drift_map = {k: (master[k] - base_w[k]) for k in base_w}
@@ -635,15 +647,21 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, compute_d
         "lag_gap_summary": {},
     }
 
-    # Optional ±25% Sync LR Bracket on fresh AdamW & fresh Muon (before delayed comparison!)
+    # Optional ±25% Fresh Sync Matrix-Only LR Bracket (keeps router/alpha & ηλ fixed, with forced/unit eval!)
     if args.run_lr_bracket:
-        print("\n=== [1B MoE] ±25% Fresh Sync LR Bracket (AdamW & Muon) ===", flush=True)
+        print("\n=== [1B MoE] ±25% Fresh Sync Matrix-Only LR Bracket (AdamW & Muon) ===", flush=True)
         for m_br in ("adamw", "muon"):
             br_out: dict[str, Any] = {}
             for mult in (0.75, 1.25):
                 tag = f"bracket_{m_br}_{mult:.2f}x_sync"
-                res_b = _run_one_regime(tag, m_br, False, "sync", lr_mult=mult, do_forced_eval=False)
-                br_out[f"{mult:.2f}x"] = {"dom_ce": res_b["final"]["dom_ce"], "dom_ppl": res_b["final"]["dom_ppl"], "gen_ce": res_b["final"]["gen_ce"]}
+                res_b = _run_one_regime(tag, m_br, False, "sync", lr_mult=mult, do_forced_eval=True)
+                br_out[f"{mult:.2f}x"] = {
+                    "dom_ce": res_b["final"]["dom_ce"],
+                    "dom_ppl": res_b["final"]["dom_ppl"],
+                    "gen_ce": res_b["final"]["gen_ce"],
+                    "forced_dom_ppl": res_b["final"].get("forced_dom_ppl"),
+                    "always_on_unit_dom_ppl": res_b["final"].get("always_on_unit_dom_ppl"),
+                }
             results["lr_bracket"][m_br] = br_out
 
     arm_specs = [
@@ -769,20 +787,21 @@ def _run_85m_dense_paired(args: argparse.Namespace, device: torch.device, comput
 
     def _build_dense_opt(mode: str, mult: float, lr_mult: float = 1.0, wd_override: float | None = None) -> MuonHybridOptimizer:
         base_wd = 0.05 if wd_override is None else wd_override
-        a_lr = args.dense_adam_lr * mult * (lr_mult if mode == "adamw" else 1.0)
-        m_lr = args.dense_muon_lr * mult * (lr_mult if mode != "adamw" else 1.0)
-        eff_muon_wd = (base_wd * (a_lr / max(1e-12, m_lr))) if (args.match_shrinkage and mode != "adamw") else base_wd
+        # Matrix-only LR bracketing (Post-Astra idea_004!): non-matrix Adam groups & matrix ηλ stay CONSTANT!
+        base_adam_lr = args.dense_adam_lr * mult
+        mat_lr = (base_adam_lr * lr_mult) if mode == "adamw" else (args.dense_muon_lr * mult * lr_mult)
+        eff_mat_wd = (base_wd * (base_adam_lr / max(1e-12, mat_lr))) if args.match_shrinkage else base_wd
         groups = build_muon_groups_for_dense(
             model,
-            muon_lr=(a_lr if mode == "adamw" else m_lr),
-            adam_lr=a_lr,
+            muon_lr=mat_lr,
+            adam_lr=base_adam_lr,
             engram_lr=args.engram_lr * mult,
             weight_decay=base_wd,
             normuon=(mode == "normuon"),
         )
         for g in groups:
-            if g.get("name") == "muon_2d" and mode != "adamw":
-                g["weight_decay"] = eff_muon_wd
+            if g.get("name") == "muon_2d":
+                g["weight_decay"] = eff_mat_wd
             if mode == "adamw":
                 g["use_muon"] = False
         return MuonHybridOptimizer(groups)
@@ -1028,12 +1047,13 @@ def _run_85m_dense_paired(args: argparse.Namespace, device: torch.device, comput
 
     if args.include_outer_arms:
         outer_specs = [
-            ("dense_grouped_adamw_outer_mom_no_ns", "adamw", "outer_mom_no_ns"),
-            ("dense_grouped_adamw_outer_muon_ns", "adamw", "outer_muon_ns"),
-            ("dense_normuon_outer_muon_ns", "normuon", "outer_muon_ns"),
+            ("dense_sync_grouped_adamw_outer_muon_ns", "adamw", "sync", "outer_muon_ns"),
+            ("dense_grouped_adamw_outer_mom_no_ns", "adamw", "async", "outer_mom_no_ns"),
+            ("dense_grouped_adamw_outer_muon_ns", "adamw", "async", "outer_muon_ns"),
+            ("dense_normuon_outer_muon_ns", "normuon", "async", "outer_muon_ns"),
         ]
-        for o_name, mode, o_mode in outer_specs:
-            results["outer_arms"][o_name] = _run_dense_regime(o_name, mode, "async", outer_mode=o_mode)
+        for o_name, mode, reg, o_mode in outer_specs:
+            results["outer_arms"][o_name] = _run_dense_regime(o_name, mode, reg, outer_mode=o_mode)
 
     if "grouped_adamw" in results["lag_gap_summary"]:
         ga = results["lag_gap_summary"]["grouped_adamw"]
