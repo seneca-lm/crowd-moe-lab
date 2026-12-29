@@ -269,7 +269,7 @@ def outer_muon_step(
             step_idx > warmup_rounds
             and d.ndim in (2, 3)
             and min(d.shape[-2], d.shape[-1]) >= 8
-            and not any(s in k for s in ("router", "alpha", "norm", "embed", "lm_head", "engram", "o_gate_proj"))
+            and not any(s in k for s in ("router", "alpha", "beta_proj", "norm", "embed", "lm_head", "engram", "o_gate_proj", "loop_film", "mtp"))
         )
 
         if d.ndim == 3:

@@ -706,11 +706,13 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, compute_d
 
     if args.include_outer_arms:
         outer_specs = [
+            ("sync_adamw_fresh_outer_mom_no_ns", "adamw", False, "sync", "outer_mom_no_ns"),
             ("sync_adamw_fresh_outer_muon_ns", "adamw", False, "sync", "outer_muon_ns"),
             ("adamw_fresh_outer_mom_no_ns", "adamw", False, "async", "outer_mom_no_ns"),
             ("adamw_fresh_outer_muon_ns", "adamw", False, "async", "outer_muon_ns"),
             ("muon_fresh_outer_mom_no_ns", "muon", False, "async", "outer_mom_no_ns"),
             ("muon_fresh_outer_muon_ns", "muon", False, "async", "outer_muon_ns"),
+            ("normuon_carried_outer_mom_no_ns", "normuon", True, "async", "outer_mom_no_ns"),
             ("normuon_carried_outer_muon_ns", "normuon", True, "async", "outer_muon_ns"),
         ]
         for o_name, mode, use_carry, regime, o_mode in outer_specs:
@@ -1047,9 +1049,11 @@ def _run_85m_dense_paired(args: argparse.Namespace, device: torch.device, comput
 
     if args.include_outer_arms:
         outer_specs = [
+            ("dense_sync_grouped_adamw_outer_mom_no_ns", "adamw", "sync", "outer_mom_no_ns"),
             ("dense_sync_grouped_adamw_outer_muon_ns", "adamw", "sync", "outer_muon_ns"),
             ("dense_grouped_adamw_outer_mom_no_ns", "adamw", "async", "outer_mom_no_ns"),
             ("dense_grouped_adamw_outer_muon_ns", "adamw", "async", "outer_muon_ns"),
+            ("dense_normuon_outer_mom_no_ns", "normuon", "async", "outer_mom_no_ns"),
             ("dense_normuon_outer_muon_ns", "normuon", "async", "outer_muon_ns"),
         ]
         for o_name, mode, reg, o_mode in outer_specs:

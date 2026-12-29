@@ -835,7 +835,8 @@ def test_18_arch_recall_no_shortcut_invariants() -> None:
     assert all(q["input_ids"][:-4] == qs4[0]["input_ids"][:-4] for q in qs4), "2x2 grid must share identical body!"
     assert len({q["target_id"] for q in qs4}) == 4, "2x2 grid must have 4 distinct values!"
     ep_mc = build_compositional_2x2_episode(vocab, filler, rng, 1024, 8, (300, 920), missing_corner=True)
-    assert ep_mc["target_id"] == vocab.missing_tok
+    assert ep_mc["target_id"] == vocab.missing_tok and ep_mc["num_keys"] == 8
+    assert ep_mc["input_ids"][:-4] == ep_mc["alt_input_ids"][:-4] and ep_mc["alt_target_id"] != vocab.missing_tok
     qa_mc, qb_mc = ep_mc["input_ids"][-3], ep_mc["input_ids"][-2]
     assert qa_mc in ep_mc["input_ids"][:-4] and qb_mc in ep_mc["input_ids"][:-4], "Missing-corner must keep both components in body!"
 

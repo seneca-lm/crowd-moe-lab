@@ -665,7 +665,9 @@ def build_compositional_2x2_episode(
     bind_len = 6
     d_lo, d_hi = dist_range
     n_grid = 3 if missing_corner else 4
-    n_slots = num_keys - (1 if missing_corner else 0)
+    # Post-Astra #004: keep exact `num_keys` (8) visible bindings in BOTH complete & missing_corner
+    # (replacing the removed corner with an 8th distractor -> zero binding-count cue!)
+    n_slots = num_keys
 
     # Sample `n_slots` exchangeable off-lattice positions where at least `n_grid` fall in `dist_range`!
     positions: list[int] = []
@@ -710,9 +712,16 @@ def build_compositional_2x2_episode(
         miss_k = corners[3]  # (a1, b1) — both a1 and b1 are bound elsewhere in body!
         seq = body + [q_open, miss_k[0], miss_k[1], q_eq]
         parsed = parse_and_verify_episode(seq, delims, vocab.missing_tok, vocab.missing_tok)
+        # Same-body present-corner twin query (`(a0, b0)`) eliminates count/always-missing shortcuts!
+        pres_k = corners[0]
+        pres_v = corner_vals[pres_k]
+        alt_seq = body + [q_open, pres_k[0], pres_k[1], q_eq]
+        parse_and_verify_episode(alt_seq, delims, pres_v, vocab.missing_tok)
         return {
             "input_ids": seq,
             "target_id": vocab.missing_tok,
+            "alt_input_ids": alt_seq,
+            "alt_target_id": pres_v,
             "last_binding_val": parsed["last_binding_val"],
             "num_keys": n_slots,
             "is_missing_corner": True,
