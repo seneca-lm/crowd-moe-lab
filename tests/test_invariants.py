@@ -660,6 +660,102 @@ def test_16_muon_normuon_and_outer_invariants():
     print(f"[PASS 16] NorMuon Transpose Parity ({diff_t:.2e}), Zero-Packet Guard & Norm-Matched Outer-Mom OK")
 
 
+def test_17_v18_gqa_gate_and_sliding_window_parity():
+    """Verifies Track 1B/1C v1.8 architectural extensions:
+      1. Identity-Init GQA Output Gate (`2*sigmoid(h@Wg)`, Wg=0): Step-0 bit-exact parity (`0.0`),
+         nonzero gate gradient on backward probe, and unchanged KV-cache shapes.
+      2. Explicit Core GQA Masks (`{4,8}`, `{3,6}`, `{2,5,8}`) + matched-capacity FFN channels (`+49`
+         residual at d=512, H=8 matching Astra's exact calculation!).
+      3. Loop-Asymmetric Sliding-Window / Full GQA (`(8, 0)` and `(0, 8)`): exact parity across
+         one-shot prefill, multi-token chunked decode (`10 + 7 + 7`), and 1-token decode past eviction,
+         with windowed KV cache capped at `W - 1 = 7` and full loop keeping all `24` tokens!
+    """
+    torch.manual_seed(909)
+    cfg_base = CrowdV17Config.tiny_test(vocab_size=128)
+    cfg_gate = CrowdV17Config.tiny_test(vocab_size=128)
+    cfg_gate.gqa_output_gate = True
+
+    m_base = CrowdV17Anchor(cfg_base).eval()
+    m_gate = CrowdV17Anchor(cfg_gate).eval()
+    # Copy all shared weights by name so RNG offset from extra o_gate_proj cannot perturb init!
+    sd_b = m_base.state_dict()
+    sd_g = m_gate.state_dict()
+    for k, v in sd_b.items():
+        if k in sd_g and sd_g[k].shape == v.shape:
+            sd_g[k].copy_(v)
+    m_gate.load_state_dict(sd_g)
+
+    x = torch.randint(0, 128, (2, 20))
+    with torch.no_grad():
+        o_b = m_base(x, use_cache=True)
+        o_g = m_gate(x, use_cache=True)
+    diff0 = (o_b.logits - o_g.logits).abs().max().item()
+    assert diff0 == 0.0, f"GQA output gate broke Step-0 bit identity: diff={diff0}"
+    for k_kv, (kb, vb) in o_b.past_key_values.core_kv.items():
+        kg, vg = o_g.past_key_values.core_kv[k_kv]
+        assert kb.shape == kg.shape and vb.shape == vg.shape
+
+    # Nonzero gradient probe on o_gate_proj
+    m_gate.train()
+    out_tr = m_gate(x, labels=x, run_mtp=False)
+    out_tr.loss.backward()
+    gate_grads = [blk.o_gate_proj.weight.grad.abs().max().item() for blk in list(m_gate.entry_blocks) + list(m_gate.core_blocks) + list(m_gate.exit_blocks) if blk.o_gate_proj is not None]
+    assert len(gate_grads) > 0 and min(gate_grads) > 0.0, f"Zero gate gradient detected: {gate_grads}"
+
+    # Verify exact core GQA placement masks & matched-capacity weight delta at d=512, H=8
+    cfg_48 = CrowdV17Config(hidden_size=512, intermediate_size=1408, num_attention_heads=8, num_key_value_heads=2, head_dim=64, num_entry_layers=2, num_core_layers=8, num_exit_layers=2, core_gqa_layers=(4, 8), engram_buckets=0, mtp_weight=0.0)
+    cfg_36 = CrowdV17Config(hidden_size=512, intermediate_size=1408, num_attention_heads=8, num_key_value_heads=2, head_dim=64, num_entry_layers=2, num_core_layers=8, num_exit_layers=2, core_gqa_layers=(3, 6), engram_buckets=0, mtp_weight=0.0)
+    cfg_258_mc = CrowdV17Config(hidden_size=512, intermediate_size=1408, num_attention_heads=8, num_key_value_heads=2, head_dim=64, num_entry_layers=2, num_core_layers=8, num_exit_layers=2, core_gqa_layers=(2, 5, 8), core_ffn_extra_channels=(64, 64, 64, 48, 48, 48, 48, 48), engram_buckets=0, mtp_weight=0.0)
+    with torch.device("meta"):
+        p_48 = sum(p.numel() for p in CrowdV17Anchor(cfg_48).parameters())
+        p_36 = sum(p.numel() for p in CrowdV17Anchor(cfg_36).parameters())
+        m_258 = CrowdV17Anchor(cfg_258_mc)
+        p_258 = sum(p.numel() for p in m_258.parameters())
+        gqa_idxs = [i + 1 for i, b in enumerate(m_258.core_blocks) if not b.use_deltanet]
+    assert p_48 == p_36, f"{{4,8}} vs {{3,6}} param mismatch: {p_48} vs {p_36}"
+    assert gqa_idxs == [2, 5, 8], f"Unexpected core GQA indices: {gqa_idxs}"
+    assert p_258 - p_48 == 49, f"Expected exact +49 matched-capacity residual, got {p_258 - p_48}"
+
+    # Verify Loop-Asymmetric Sliding-Window EVICTION parity (1-shot vs chunked multi-token vs 1-token!)
+    for win_pair, win_loop, full_loop in (((8, 0), 0, 1), ((0, 8), 1, 0)):
+        torch.manual_seed(910 + win_loop)
+        cfg_w = CrowdV17Config.tiny_test(vocab_size=128)
+        cfg_w.core_gqa_window_by_loop = win_pair
+        cfg_w.gqa_output_gate = True
+        mw = CrowdV17Anchor(cfg_w).eval()
+        seq = torch.randint(0, 128, (1, 24))  # 24 >> W=8 forces multiple evictions!
+
+        with torch.no_grad():
+            full_logits = mw(seq, use_cache=False).logits
+
+            # Multi-token chunked decode: 10 + 7 + 7 (crosses W=8 eviction boundary!)
+            o1 = mw(seq[:, :10], use_cache=True)
+            o2 = mw(seq[:, 10:17], past_key_values=o1.past_key_values, use_cache=True)
+            o3 = mw(seq[:, 17:24], past_key_values=o2.past_key_values, use_cache=True)
+            chunk_logits = torch.cat((o1.logits, o2.logits, o3.logits), dim=1)
+            diff_chunk = (full_logits - chunk_logits).abs().max().item()
+            assert diff_chunk < 2e-5, f"Multi-token windowed decode mismatch ({win_pair}): {diff_chunk}"
+
+            # Verify windowed core loop cache is trimmed to W-1=7 while full core loop keeps all 24!
+            core_gqa_ci = [ci for ci, b in enumerate(mw.core_blocks) if not b.use_deltanet][0]
+            assert o3.past_key_values.core_kv[(win_loop, core_gqa_ci)][0].shape[2] == 7
+            assert o3.past_key_values.core_kv[(full_loop, core_gqa_ci)][0].shape[2] == 24
+
+            # Single-token step-by-step decode past eviction: 10 + 1*14
+            oc = mw(seq[:, :10], use_cache=True)
+            step_outs = [oc.logits]
+            cache = oc.past_key_values
+            for pos in range(10, 24):
+                os1 = mw(seq[:, pos : pos + 1], past_key_values=cache, use_cache=True)
+                step_outs.append(os1.logits)
+                cache = os1.past_key_values
+            step_logits = torch.cat(step_outs, dim=1)
+            diff_step = (full_logits - step_logits).abs().max().item()
+            assert diff_step < 2e-5, f"1-token windowed decode mismatch ({win_pair}): {diff_step}"
+
+    print(f"[PASS 17] v1.8 GQA Output Gate (Step-0=0.0, grad>0), Core Masks (+49 cap) & Windowed Eviction Parity OK")
+
+
 def main() -> None:
     test_1_meta_1b_and_hybrid_math()
     test_2_step0_bit_identity()
@@ -677,7 +773,8 @@ def main() -> None:
     test_14_int8_int4_quantization_roundtrip()
     test_15_budget_capped_topk()
     test_16_muon_normuon_and_outer_invariants()
-    print("\nALL 16 CROWD-MOE-LAB INVARIANT TESTS PASSED!")
+    test_17_v18_gqa_gate_and_sliding_window_parity()
+    print("\nALL 17 CROWD-MOE-LAB INVARIANT TESTS PASSED!")
 
 
 if __name__ == "__main__":

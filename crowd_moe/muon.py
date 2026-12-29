@@ -191,9 +191,9 @@ def build_muon_groups_for_dense(
             continue
         if "engram.table" in name:
             engram_p.append(p)
-        elif p.ndim == 2 and not any(k in name for k in ("embed_tokens", "lm_head", "engram", "norm", "alpha_proj", "beta_proj")):
+        elif p.ndim == 2 and not any(k in name for k in ("embed_tokens", "lm_head", "engram", "norm", "alpha_proj", "beta_proj", "o_gate_proj")):
             muon_p.append(p)
-        elif p.ndim >= 2 and not any(k in name for k in ("embed_tokens", "lm_head", "norm", "loop_film", "alpha_proj", "beta_proj")):
+        elif p.ndim >= 2 and not any(k in name for k in ("embed_tokens", "lm_head", "norm", "loop_film", "alpha_proj", "beta_proj", "o_gate_proj")):
             adam_decay_p.append(p)
         else:
             adam_nodecay_p.append(p)
@@ -269,7 +269,7 @@ def outer_muon_step(
             step_idx > warmup_rounds
             and d.ndim in (2, 3)
             and min(d.shape[-2], d.shape[-1]) >= 8
-            and not any(s in k for s in ("router", "alpha", "norm", "embed", "lm_head", "engram"))
+            and not any(s in k for s in ("router", "alpha", "norm", "embed", "lm_head", "engram", "o_gate_proj"))
         )
 
         if d.ndim == 3:

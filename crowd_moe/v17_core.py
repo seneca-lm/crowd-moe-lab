@@ -121,6 +121,11 @@ class CrowdV17Config:
     use_deltanet: bool = True
     deltanet_full_every: int = 4
     deltanet_chunk_size: int = 64
+    # v1.8 Architecture Research Extensions (all default to exact v1.7 parity!)
+    gqa_output_gate: bool = False  # Identity-init per-head scalar gate 2*sigmoid(h @ Wg), Wg=0
+    core_gqa_layers: tuple[int, ...] | list[int] | None = None  # Explicit 1-based core GQA block indices
+    core_gqa_window_by_loop: tuple[int, ...] | list[int] | None = None  # Per-loop sliding window W (0=full)
+    core_ffn_extra_channels: tuple[int, ...] | list[int] | None = None  # Optional per-core-block extra FFN channels
     engram_buckets: int = 683593
     engram_dim: int = 512
     engram_layer: int = 2
@@ -535,6 +540,7 @@ class CrowdV17Block(nn.Module):
         is_core: bool = False,
         accept_value_residual: bool = False,
         use_deltanet: bool = False,
+        ffn_intermediate_override: int | None = None,
     ):
         super().__init__()
         self.cfg = cfg
@@ -561,6 +567,7 @@ class CrowdV17Block(nn.Module):
             self.q_proj = self.k_proj = self.v_proj = self.o_proj = None
             self.q_norm = self.k_norm = None
             self.v_res_alpha = None
+            self.o_gate_proj = None
         else:
             self.deltanet = None
             self.q_proj = nn.Linear(cfg.hidden_size, self.num_heads * self.head_dim, bias=False)
@@ -570,10 +577,12 @@ class CrowdV17Block(nn.Module):
             self.q_norm = RMSNorm(self.head_dim, eps=cfg.rms_norm_eps) if cfg.qk_norm else None
             self.k_norm = RMSNorm(self.head_dim, eps=cfg.rms_norm_eps) if cfg.qk_norm else None
             self.v_res_alpha = nn.Parameter(torch.tensor(0.5)) if self.accept_value_residual else None
+            self.o_gate_proj = nn.Linear(cfg.hidden_size, self.num_heads, bias=False) if cfg.gqa_output_gate else None
 
-        self.gate_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
-        self.up_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
-        self.down_proj = nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=False)
+        inter_dim = int(cfg.intermediate_size if ffn_intermediate_override is None else ffn_intermediate_override)
+        self.gate_proj = nn.Linear(cfg.hidden_size, inter_dim, bias=False)
+        self.up_proj = nn.Linear(cfg.hidden_size, inter_dim, bias=False)
+        self.down_proj = nn.Linear(inter_dim, cfg.hidden_size, bias=False)
 
     def forward(
         self,
@@ -590,6 +599,7 @@ class CrowdV17Block(nn.Module):
         delta_module: nn.Module | None = None,
         attn_film_module: nn.Module | None = None,
         domain_targets: torch.Tensor | None = None,
+        window_size: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor | None, Any, torch.Tensor | None]:
         s1 = self.loop_film_attn[loop_idx] if (self.loop_film_attn is not None and loop_idx >= 0) else None
         h = self.norm1(x, scale_mod=s1)
@@ -622,26 +632,54 @@ class CrowdV17Block(nn.Module):
                 lam = torch.sigmoid(self.v_res_alpha).to(v.dtype)
                 v = (1.0 - lam) * v + lam * v0.to(v.dtype)
 
+            l_prev = 0
             if kv_cache is not None:
                 k_prev, v_prev = kv_cache
+                l_prev = int(k_prev.shape[2])
                 k = torch.cat((k_prev, k), dim=2)
                 v = torch.cat((v_prev, v), dim=2)
-            if use_cache:
-                next_cache = (k, v)
 
             k_attn = k.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k
             v_attn = v.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v
 
-            if t == 1 and kv_cache is not None:
+            w_sz = int(window_size)
+            if w_sz > 0:
+                # Exact sliding-window causal mask using TRUE absolute key positions `k_start = pos_offset - l_prev`
+                k_len = int(k_attn.shape[2])
+                k_start = pos_offset - l_prev
+                q_idx = torch.arange(pos_offset, pos_offset + t, device=x.device)[:, None]
+                k_idx = torch.arange(k_start, k_start + k_len, device=x.device)[None, :]
+                attn_mask = (k_idx <= q_idx) & (k_idx > (q_idx - w_sz))
+                attn = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=attn_mask, is_causal=False)
+            elif t == 1 and kv_cache is not None:
                 attn = F.scaled_dot_product_attention(q, k_attn, v_attn, is_causal=False)
             elif kv_cache is not None:
-                k_len = k_attn.shape[2]
+                k_len = int(k_attn.shape[2])
+                k_start = pos_offset - l_prev
                 q_idx = torch.arange(pos_offset, pos_offset + t, device=x.device)[:, None]
-                k_idx = torch.arange(0, k_len, device=x.device)[None, :]
+                k_idx = torch.arange(k_start, k_start + k_len, device=x.device)[None, :]
                 attn_mask = k_idx <= q_idx
                 attn = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=attn_mask, is_causal=False)
             else:
                 attn = F.scaled_dot_product_attention(q, k_attn, v_attn, is_causal=True)
+
+            # Trim KV cache AFTER computing multi-token attention (keep last W-1 prior keys for next query!)
+            if use_cache:
+                if w_sz > 0:
+                    keep = max(0, w_sz - 1)
+                    if keep == 0:
+                        next_cache = (k[:, :, :0, :].contiguous(), v[:, :, :0, :].contiguous())
+                    elif k.shape[2] > keep:
+                        next_cache = (k[:, :, -keep:, :].contiguous(), v[:, :, -keep:, :].contiguous())
+                    else:
+                        next_cache = (k, v)
+                else:
+                    next_cache = (k, v)
+
+            if self.o_gate_proj is not None:
+                # Identity-Init per-head scalar output gate: 2 * sigmoid(h @ Wg); at Wg=0, 2*sigmoid(0) == 1.0 exactly!
+                g_head = (2.0 * torch.sigmoid(self.o_gate_proj(h))).transpose(1, 2).unsqueeze(-1).to(attn.dtype)
+                attn = attn * g_head
 
             x = x + self.o_proj(attn.transpose(1, 2).contiguous().view(b, t, self.num_heads * self.head_dim))
 
@@ -677,13 +715,27 @@ class CrowdV17Anchor(nn.Module):
                 for i in range(config.num_entry_layers)
             ]
         )
+        core_gqa_set = set(int(idx) for idx in config.core_gqa_layers) if config.core_gqa_layers is not None else None
+        extra_ch = list(config.core_ffn_extra_channels) if config.core_ffn_extra_channels is not None else None
         self.core_blocks = nn.ModuleList(
             [
                 CrowdV17Block(
                     config,
                     is_core=True,
                     accept_value_residual=True,
-                    use_deltanet=(config.use_deltanet and ((i + 1) % max(1, config.deltanet_full_every) != 0)),
+                    use_deltanet=(
+                        config.use_deltanet
+                        and (
+                            ((i + 1) not in core_gqa_set)
+                            if core_gqa_set is not None
+                            else ((i + 1) % max(1, config.deltanet_full_every) != 0)
+                        )
+                    ),
+                    ffn_intermediate_override=(
+                        (config.intermediate_size + int(extra_ch[i]))
+                        if (extra_ch is not None and i < len(extra_ch))
+                        else None
+                    ),
                 )
                 for i in range(config.num_core_layers)
             ]
@@ -727,6 +779,8 @@ class CrowdV17Anchor(nn.Module):
             for blk in list(self.entry_blocks) + list(self.core_blocks) + list(self.exit_blocks):
                 if blk.o_proj is not None:
                     blk.o_proj.weight.mul_(res_scale)
+                    if blk.o_gate_proj is not None:
+                        nn.init.zeros_(blk.o_gate_proj.weight)
                 elif blk.deltanet is not None:
                     blk.deltanet.proj.weight.mul_(res_scale)
                     nn.init.constant_(blk.deltanet.alpha_proj.bias, 2.8)
@@ -775,6 +829,7 @@ class CrowdV17Anchor(nn.Module):
         delta_module: nn.Module | None = None,
         attn_film_module: nn.Module | None = None,
         domain_targets: torch.Tensor | None = None,
+        window_size: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor | None, Any, torch.Tensor | None]:
         if self.gradient_checkpointing and self.training and not use_cache and not return_v:
             # Checkpoint only when grads can flow through x or an attached trainable module
@@ -797,6 +852,7 @@ class CrowdV17Anchor(nn.Module):
                         delta_module=delta_module,
                         attn_film_module=attn_film_module,
                         domain_targets=domain_targets,
+                        window_size=window_size,
                     )
                     if aux is not None:
                         has_aux[0] = True
@@ -819,6 +875,7 @@ class CrowdV17Anchor(nn.Module):
             delta_module=delta_module,
             attn_film_module=attn_film_module,
             domain_targets=domain_targets,
+            window_size=window_size,
         )
 
     def forward(
@@ -886,6 +943,8 @@ class CrowdV17Anchor(nn.Module):
             if lp > 0:
                 x = self.loop_cond.loop_norm(alpha * x + (1.0 - alpha) * x_entry)
             x = x + self.loop_cond.loop_emb[lp].to(x.dtype)
+            win_cfg = self.config.core_gqa_window_by_loop
+            core_win = int(win_cfg[lp]) if (win_cfg is not None and lp < len(win_cfg)) else 0
             for ci, blk in enumerate(self.core_blocks):
                 key = (lp, ci)
                 kv_in = cache.core_kv.get(key) if (cache is not None and not blk.use_deltanet) else None
@@ -895,6 +954,7 @@ class CrowdV17Anchor(nn.Module):
                 x, _, next_st, aux = self._run_block(
                     blk, x, cos, sin, pos_offset, lp, v0, False,
                     kv_in, dn_in, use_cache, delta_module=dm, attn_film_module=fm, domain_targets=domain_targets,
+                    window_size=(0 if blk.use_deltanet else core_win),
                 )
                 if aux is not None:
                     aux_losses.append(aux)

@@ -273,8 +273,11 @@ def _measure_step_rms_map(before: dict[str, torch.Tensor], after: dict[str, torc
     return rms_map, dropped_zero
 
 
-def _compare_rms_maps(rms_a: dict[str, float], rms_m: dict[str, float], family_filter: str = "") -> dict[str, Any]:
-    common = [k for k in rms_a if k in rms_m and (not family_filter or family_filter in k)]
+def _compare_rms_maps(rms_a: dict[str, float], rms_m: dict[str, float], family_filter: str | tuple[str, ...] = "") -> dict[str, Any]:
+    if isinstance(family_filter, str):
+        common = [k for k in rms_a if k in rms_m and (not family_filter or family_filter in k)]
+    else:
+        common = [k for k in rms_a if k in rms_m and any(f in k for f in family_filter)]
     if not common:
         return {"count": 0, "median_ratio_m_over_a": None, "recommended_lr_mult": None}
     ratios = [rms_m[k] / rms_a[k] for k in common]
@@ -825,8 +828,8 @@ def _run_85m_dense_paired(args: argparse.Namespace, device: torch.device, comput
         }
     for m_cal in ("muon", "normuon"):
         rms_pilot[f"{m_cal}_vs_adamw_step1_all"] = _compare_rms_maps(s1_maps["adamw"], s1_maps[m_cal], "")
-        rms_pilot[f"{m_cal}_vs_adamw_step1_attn"] = _compare_rms_maps(s1_maps["adamw"], s1_maps[m_cal], "attn")
-        rms_pilot[f"{m_cal}_vs_adamw_step1_mlp"] = _compare_rms_maps(s1_maps["adamw"], s1_maps[m_cal], "mlp")
+        rms_pilot[f"{m_cal}_vs_adamw_step1_attn"] = _compare_rms_maps(s1_maps["adamw"], s1_maps[m_cal], ("q_proj", "k_proj", "v_proj", "o_proj", "deltanet."))
+        rms_pilot[f"{m_cal}_vs_adamw_step1_mlp"] = _compare_rms_maps(s1_maps["adamw"], s1_maps[m_cal], ("gate_proj", "up_proj", "down_proj"))
         rms_pilot[f"{m_cal}_vs_adamw_steps2_8_all"] = _compare_rms_maps(s28_maps["adamw"], s28_maps[m_cal], "")
     print("Dense RMS Pilot Summary:", json.dumps(rms_pilot, indent=2), flush=True)
 
