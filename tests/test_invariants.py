@@ -980,6 +980,82 @@ def test_20_cg_verify_norm_ratio_and_late_replay_probes():
     print("[PASS 20] Track 1A cg-verify Layer-1 Ratio Probe + Late Nonzero-Checkout Replay Selection OK")
 
 
+def test_21_none_suppressed_em_and_native_4k_packing():
+    """Verifies Astra #009 `none_suppressed_em` suppresses ONLY `missing_tok` (keeping all 65,535
+    other vocabulary tokens intact!) AND verifies native `seq_len=4096` packed training rows have
+    exact 64 shifted targets/row with zero cross-episode key repeats across all 32 episodes."""
+    import numpy as np
+    from bench.run_v18_arch_recall_lab import (
+        RetrievalVocab,
+        build_exchangeable_episode,
+        build_packed_train_batch,
+        evaluate_transfer_suite,
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tok_bin = Path(tmp) / "gen.bin"
+        rng_tok = np.random.default_rng(21)
+        arr = np.repeat(np.arange(100, 450, dtype=np.uint16), 300)
+        rng_tok.shuffle(arr)
+        arr.tofile(tok_bin)
+        vocab = RetrievalVocab(tok_bin)
+
+    rng = np.random.default_rng(2101)
+    filler = rng.integers(1000, 5000, size=100_000, dtype=np.uint16)
+
+    # 1. Native 4096 packed training row: 32 episodes x 2 queries = exact 64 labels/row & 0 cross-episode repeats!
+    bx4k, by4k = build_packed_train_batch(vocab, filler, rng, batch_size=2, seq_len=4096, ep_len=128)
+    assert (by4k[:, 1:] != -100).sum(dim=1).tolist() == [64, 64]
+    d_open = vocab.train_delims[0]
+    for r in range(2):
+        row = bx4k[r].tolist()
+        seen_keys: set[tuple[int, int]] = set()
+        for ep_i in range(32):
+            chunk = row[ep_i * 128 : (ep_i + 1) * 128]
+            ks = {(chunk[i + 1], chunk[i + 2]) for i in range(len(chunk) - 5) if chunk[i] == d_open}
+            assert seen_keys.isdisjoint(ks), f"Cross-episode key repeat at 4K row {r}, ep {ep_i}"
+            seen_keys |= ks
+
+    # 2. Synthetic logit falsifier proving `none_suppressed_em` suppresses ONLY `missing_tok`!
+    ep = build_exchangeable_episode(vocab, filler, rng, 128, 4, (20, 96), "standard", False, "eval")
+    tgt = int(ep["target_id"])
+    alt_tgt = int(ep["alt_target_id"])
+    non_value_distractor = vocab.safe_filler_id
+    assert non_value_distractor not in vocab.value_set and non_value_distractor != vocab.missing_tok
+
+    class _MockModel(nn.Module):
+        def __init__(self, logits_vec: torch.Tensor):
+            super().__init__()
+            self.logits_vec = logits_vec
+        def forward(self, x, **kwargs):
+            class _Out:
+                pass
+            o = _Out()
+            o.logits = self.logits_vec.view(1, 1, -1).expand(x.shape[0], 1, -1)
+            return o
+
+    vsize = max(max(ep["input_ids"]), max(ep["alt_input_ids"]), non_value_distractor, vocab.missing_tok) + 16
+    # Case A: missing_tok is #1 (10.0), tgt is #2 (5.0) -> raw EM=0%, none_suppressed_em=100%!
+    l_a = torch.zeros(vsize)
+    l_a[vocab.missing_tok] = 10.0
+    l_a[tgt] = 5.0
+    res_a = evaluate_transfer_suite(_MockModel(l_a), {"case_a": [ep]}, vocab, torch.device("cpu"), torch.float32)["case_a"]
+    assert res_a["exact_match_pct"] == 0.0
+    assert res_a["none_suppressed_em_pct"] == 100.0
+    assert res_a["missing_fpr_pct"] == 100.0
+
+    # Case B: non-value vocab distractor is #1 (10.0), tgt is #2 (5.0) -> present_value_em=100% BUT none_suppressed_em=0%!
+    l_b = torch.zeros(vsize)
+    l_b[non_value_distractor] = 10.0
+    l_b[tgt] = 5.0
+    res_b = evaluate_transfer_suite(_MockModel(l_b), {"case_b": [ep]}, vocab, torch.device("cpu"), torch.float32)["case_b"]
+    assert res_b["exact_match_pct"] == 0.0
+    assert res_b["present_value_em_pct"] == 100.0
+    assert res_b["none_suppressed_em_pct"] == 0.0
+    assert alt_tgt != tgt
+    print("[PASS 21] Astra #009 none_suppressed_em (ONLY missing_tok masked) + Native 4K Packed Disjointness OK")
+
+
 def main() -> None:
     test_1_meta_1b_and_hybrid_math()
     test_2_step0_bit_identity()
@@ -1001,7 +1077,8 @@ def main() -> None:
     test_18_arch_recall_no_shortcut_invariants()
     test_19_idea009_nll_decomp_combo_init_and_gate_override()
     test_20_cg_verify_norm_ratio_and_late_replay_probes()
-    print("\nALL 20 CROWD-MOE-LAB INVARIANT TESTS PASSED!")
+    test_21_none_suppressed_em_and_native_4k_packing()
+    print("\nALL 21 CROWD-MOE-LAB INVARIANT TESTS PASSED!")
 
 
 if __name__ == "__main__":

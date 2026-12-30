@@ -81,6 +81,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--eval-seed", type=int, default=-1, help="Decoupled eval RNG seed (-1 = match --seed for backwards-compat manifest)")
     p.add_argument("--code-doc-offset", type=int, default=0, help="Skip first N qualifying even/odd code docs")
+    p.add_argument("--max-code-probes", type=int, default=80, help="Maximum qualifying disjoint code docs for natural identifier recall (up to 174 in code_val.bin test)")
     p.add_argument("--exclude-code-doc-ids-from", type=str, default="", help="Optional prior results.json whose code_probe_doc_ids are strictly excluded for disjoint second panel (Astra idea_010!)")
     p.add_argument("--dense-ce-milestones", action=argparse.BooleanOptionalAction, default=False, help="Log real val CE every 1M tokens from 12M..20M for honest crossing")
     p.add_argument("--gate-ablation", action=argparse.BooleanOptionalAction, default=False, help="Before deleting model, ablate learned GQA gates vs all-ones, static mean, and MSE-optimal activation-weighted c*")
@@ -753,12 +754,16 @@ def verify_curriculum_causality_and_labels(
     vocab: RetrievalVocab,
     filler_mm: np.memmap,
     device: torch.device,
+    seq_len: int = 1024,
 ) -> None:
-    """Startup self-test (Astra #003): verifies exact 16 targets/row AND strict causality at `q_eq`."""
+    """Startup self-test (Astra #003): verifies exact 2*(seq_len/128) targets/row AND strict causality at `q_eq`."""
     rng = np.random.default_rng(12345)
-    bx, by = build_packed_train_batch(vocab, filler_mm, rng, batch_size=2, seq_len=1024, ep_len=128)
+    bx, by = build_packed_train_batch(vocab, filler_mm, rng, batch_size=2, seq_len=seq_len, ep_len=128)
+    expected_labels = 2 * (seq_len // 128)
     valid_per_row = (by[:, 1:] != -100).sum(dim=1).tolist()
-    assert valid_per_row == [16, 16], f"Expected exact 16 valid shifted targets/row, got {valid_per_row}"
+    assert valid_per_row == [expected_labels, expected_labels], (
+        f"Expected exact {expected_labels} valid shifted targets/row at seq_len={seq_len}, got {valid_per_row}"
+    )
 
     # Tiny model causality check: replacing all future tokens after first `q_eq` leaves logits at `q_eq` IDENTICAL!
     tiny_cfg = CrowdV17Config(
@@ -1069,15 +1074,24 @@ def evaluate_transfer_suite(
         nll_V_given_A_list: list[float] = []
         nll_y_given_V_list: list[float] = []
         pres_val_em_list: list[float] = []
+        # Astra `#009` none-suppressed EM: suppress ONLY `missing_tok`, keep all 65,535 other vocab tokens intact!
+        none_supp_em_list: list[float] = []
+        none_supp_ks_both_list: list[float] = []
+        miss_tok_log_odds_list: list[float] = []
         ks_log_odds_S_list: list[float] = []
         bf16_nan_fallbacks = 0
+
+        def _pred_none_suppressed(lp_vec: torch.Tensor) -> int:
+            lp_ns = lp_vec.clone()
+            lp_ns[vocab.missing_tok] = -1e9
+            return int(lp_ns.argmax().item())
 
         for ep in episodes:
             if ep.get("is_comp_2x2"):
                 qs = ep["comp_queries"]
                 hits4 = []
                 nlls4 = []
-                q_nll_A, q_nll_VA, q_nll_yV, q_pem = [], [], [], []
+                q_nll_A, q_nll_VA, q_nll_yV, q_pem, q_nsem = [], [], [], [], []
                 pres_vals = sorted({tok for tok in qs[0]["input_ids"] if tok in val_set})
                 pres_t = torch.tensor(pres_vals, dtype=torch.long, device=device) if pres_vals else None
                 for q in qs:
@@ -1086,6 +1100,8 @@ def evaluate_transfer_suite(
                     t_q = int(q["target_id"])
                     hits4.append(1.0 if p_q == t_q else 0.0)
                     nlls4.append(float(-lp_q[t_q].item()))
+                    if t_q != vocab.missing_tok:
+                        q_nsem.append(1.0 if _pred_none_suppressed(lp_q) == t_q else 0.0)
                     if pres_t is not None and t_q in pres_vals:
                         log_p_A = float(torch.logsumexp(lp_q[val_idx_t], dim=0).item())
                         lp_pres = lp_q[pres_t]
@@ -1096,6 +1112,8 @@ def evaluate_transfer_suite(
                         q_pem.append(1.0 if pres_vals[int(lp_pres.argmax().item())] == t_q else 0.0)
                 em_hits.append(float(np.mean(hits4)))
                 nlls.append(float(np.mean(nlls4)))
+                if q_nsem:
+                    none_supp_em_list.append(float(np.mean(q_nsem)))
                 if q_nll_A:
                     nll_in_A_list.append(float(np.mean(q_nll_A)))
                     nll_V_given_A_list.append(float(np.mean(q_nll_VA)))
@@ -1113,6 +1131,10 @@ def evaluate_transfer_suite(
             bf16_nan_fallbacks += int(fb)
             em_hits.append(1.0 if pred == tgt else 0.0)
             nlls.append(float(-lp[tgt].item()))
+            pred_ns = _pred_none_suppressed(lp) if tgt != vocab.missing_tok else -1
+            if tgt != vocab.missing_tok:
+                none_supp_em_list.append(1.0 if pred_ns == tgt else 0.0)
+                miss_tok_log_odds_list.append(float(lp[tgt].item()) - float(lp[vocab.missing_tok].item()))
             if tgt in val_set:
                 pres_vals = sorted({tok for tok in ep["input_ids"] if tok in val_set})
                 if tgt in pres_vals:
@@ -1146,6 +1168,9 @@ def evaluate_transfer_suite(
                 tgt_alt = int(ep["alt_target_id"])
                 ks_alt_hits.append(1.0 if pred_alt == tgt_alt else 0.0)
                 ks_both_ok.append(1.0 if (pred == tgt and pred_alt == tgt_alt) else 0.0)
+                if tgt != vocab.missing_tok and tgt_alt != vocab.missing_tok:
+                    pred_alt_ns = _pred_none_suppressed(lp_alt)
+                    none_supp_ks_both_list.append(1.0 if (pred_ns == tgt and pred_alt_ns == tgt_alt) else 0.0)
                 if tgt != tgt_alt:
                     # Astra idea_009 / idea_010 exact per-query log-odds `S = 0.5 * [(lp1[v1]-lp1[v2]) + (lp2[v2]-lp2[v1])]`
                     s_val = 0.5 * ((float(lp[tgt].item()) - float(lp[tgt_alt].item())) + (float(lp_alt[tgt_alt].item()) - float(lp_alt[tgt].item())))
@@ -1198,6 +1223,14 @@ def evaluate_transfer_suite(
             entry["present_value_em_pct"] = round(100.0 * float(np.mean(pres_val_em_list)), 2)
             entry["per_ctx_present_value_em"] = pres_val_em_list
             entry["per_ctx_nll_y_given_V"] = [round(x, 4) for x in nll_y_given_V_list]
+        if none_supp_em_list:
+            entry["none_suppressed_em_pct"] = round(100.0 * float(np.mean(none_supp_em_list)), 2)
+            entry["per_ctx_none_suppressed_em"] = none_supp_em_list
+        if none_supp_ks_both_list:
+            entry["none_suppressed_ks_both_ok_pct"] = round(100.0 * float(np.mean(none_supp_ks_both_list)), 2)
+            entry["per_ctx_none_suppressed_ks_both_ok"] = none_supp_ks_both_list
+        if miss_tok_log_odds_list:
+            entry["missing_tok_log_odds"] = round(float(np.mean(miss_tok_log_odds_list)), 4)
         if ks_log_odds_S_list:
             entry["ks_log_odds_S"] = round(float(np.mean(ks_log_odds_S_list)), 4)
             entry["per_ctx_ks_log_odds_S"] = [round(x, 4) for x in ks_log_odds_S_list]
@@ -1496,10 +1529,13 @@ def compute_2x2_interaction_table(arms: dict[str, Any]) -> dict[str, Any]:
             ("L1024_K32_far_broad", "per_ctx_em"),
             ("L1024_K32_far_broad", "per_ctx_nll"),
             ("L4096_K8_PRIMARY", "per_ctx_em"),
+            ("L4096_K8_PRIMARY", "per_ctx_none_suppressed_em"),
             ("L4096_K8_PRIMARY", "per_ctx_ks_both_ok"),
+            ("L4096_K8_PRIMARY", "per_ctx_none_suppressed_ks_both_ok"),
             ("L4096_K8_PRIMARY", "per_ctx_nll"),
             ("L4096_K8_PRIMARY", "per_ctx_nll_y_given_V"),
             ("L4096_K8_PRIMARY", "per_ctx_ks_log_odds_S"),
+            ("L8192_K8_EXTRAP", "per_ctx_none_suppressed_em"),
         ]:
             va = B["transfer_recall"].get(cond, {}).get(key, [])
             vg = G["transfer_recall"].get(cond, {}).get(key, [])
@@ -1535,6 +1571,10 @@ def compute_paired_bootstrap_table(arms: dict[str, Any]) -> dict[str, Any]:
                 tr0["L4096_K8_PRIMARY"]["per_ctx_em"],
                 tr1["L4096_K8_PRIMARY"]["per_ctx_em"],
             ),
+            "PRIMARY_4k_K8_none_supp_em_diff": paired_bootstrap_ci(
+                tr0["L4096_K8_PRIMARY"].get("per_ctx_none_suppressed_em", []),
+                tr1["L4096_K8_PRIMARY"].get("per_ctx_none_suppressed_em", []),
+            ),
             "PRIMARY_4k_K8_ks_both_diff": paired_bootstrap_ci(
                 tr0["L4096_K8_PRIMARY"]["per_ctx_ks_both_ok"],
                 tr1["L4096_K8_PRIMARY"]["per_ctx_ks_both_ok"],
@@ -1569,7 +1609,7 @@ def run_merge_mode(args: argparse.Namespace) -> None:
     """Verifies identical `eval_manifest_sha256` AND identical training hyperparameters across split-GPU
     shard dirs, strictly rejects duplicate arms, merges arms & writes paired bootstrap CIs!"""
     assert len(args.merge_dirs) >= 1, "Pass --merge-dirs <dir1> <dir2> ..."
-    common_keys = ("data_dir", "total_tokens", "synth_period", "batch_size", "grad_accum", "seq_len", "optimizer", "muon_lr", "adam_lr", "engram_lr", "seed")
+    common_keys = ("data_dir", "total_tokens", "synth_period", "batch_size", "grad_accum", "seq_len", "optimizer", "muon_lr", "adam_lr", "engram_lr", "seed", "max_code_probes")
     merged: dict[str, Any] | None = None
     manifest_hash = None
     ref_cfg: dict[str, Any] | None = None
@@ -1680,7 +1720,7 @@ def main() -> None:
     code_probes = build_natural_code_recall_probes(
         data_dir / "code_val.bin",
         split=code_split,
-        max_probes=80,
+        max_probes=args.max_code_probes,
         seed=eff_eval_seed + 777,
         doc_offset=args.code_doc_offset,
         exclude_doc_ids=exclude_doc_ids if exclude_doc_ids else None,
@@ -1715,8 +1755,15 @@ def main() -> None:
     mid_step = max(1, total_steps // 2)
     ckpt_set = {max(1, total_steps // 4), mid_step, max(1, (3 * total_steps) // 4), total_steps}
     if args.dense_ce_milestones and args.total_tokens >= 12_000_000:
-        for m_tok in range(12_000_000, args.total_tokens + 1, 1_000_000):
-            ckpt_set.add(min(total_steps, max(1, int(round(m_tok / float(tok_per_step))))))
+        if args.total_tokens >= 40_000_000:
+            for m_tok in range(10_000_000, args.total_tokens + 1, 10_000_000):
+                ckpt_set.add(min(total_steps, max(1, int(round(m_tok / float(tok_per_step))))))
+            for m_tok in range(args.total_tokens - 15_000_000, args.total_tokens + 1, 5_000_000):
+                if m_tok > 0:
+                    ckpt_set.add(min(total_steps, max(1, int(round(m_tok / float(tok_per_step))))))
+        else:
+            for m_tok in range(12_000_000, args.total_tokens + 1, 1_000_000):
+                ckpt_set.add(min(total_steps, max(1, int(round(m_tok / float(tok_per_step))))))
     ckpt_steps = sorted(ckpt_set)
 
     all_results: dict[str, Any] = {
@@ -1733,8 +1780,12 @@ def main() -> None:
     }
 
     with lock_ctx:
-        verify_curriculum_causality_and_labels(vocab, filler_train_mm, device)
-        print("  [self-test PASS] 16 targets/row, strict q_eq causality & last_token_logits_only verified!", flush=True)
+        verify_curriculum_causality_and_labels(vocab, filler_train_mm, device, seq_len=args.seq_len)
+        print(
+            f"  [self-test PASS] {2 * (args.seq_len // 128)} targets/row (seq_len={args.seq_len}), "
+            f"strict q_eq causality & last_token_logits_only verified!",
+            flush=True,
+        )
 
         for arm_name in arm_list:
             cfg = build_arm_config(arm_name)
@@ -1892,7 +1943,8 @@ def main() -> None:
                     f"twin(502/512)={transfer_res['L1024_K8_twin_502_512']['in_window_em_pct']}%/{transfer_res['L1024_K8_twin_502_512']['out_window_em_pct']}% "
                     f"twin(504/514)={transfer_res['L1024_K8_twin_504_514']['in_window_em_pct']}%/{transfer_res['L1024_K8_twin_504_514']['out_window_em_pct']}% | "
                     f"PRIMARY(4k_K8)={transfer_res['L4096_K8_PRIMARY']['exact_match_pct']}% "
-                    f"(ks={transfer_res['L4096_K8_PRIMARY']['key_switch_both_ok_pct']}%, NLL={transfer_res['L4096_K8_PRIMARY']['answer_nll']}) | "
+                    f"(nsEM={transfer_res['L4096_K8_PRIMARY'].get('none_suppressed_em_pct')}%, "
+                    f"ks={transfer_res['L4096_K8_PRIMARY']['key_switch_both_ok_pct']}%, NLL={transfer_res['L4096_K8_PRIMARY']['answer_nll']}) | "
                     f"8k={transfer_res['L8192_K8_EXTRAP']['exact_match_pct']}% | "
                     f"ow={transfer_res['L1024_K8_overwrite']['exact_match_pct']}% (obs {transfer_res['L1024_K8_overwrite']['obsolete_rate_pct']}%) | "
                     f"miss={transfer_res['L1024_K8_missing']['exact_match_pct']}% | code_dNLL={c_str}",
