@@ -79,6 +79,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--out-tag", type=str, default="", help="Distinct suffix for split-GPU sweeps (prevents file overwrite!)")
     p.add_argument("--merge-dirs", nargs="*", default=[], help="For --mode merge: list of shard dirs to verify & merge")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--eval-seed", type=int, default=-1, help="Decoupled eval RNG seed (-1 = match --seed for backwards-compat manifest)")
+    p.add_argument("--code-doc-offset", type=int, default=0, help="Skip first N qualifying even/odd code docs for fresh disjoint panel")
+    p.add_argument("--dense-ce-milestones", action=argparse.BooleanOptionalAction, default=False, help="Log real val CE every 1M tokens from 12M..20M for honest crossing")
+    p.add_argument("--gate-ablation", action=argparse.BooleanOptionalAction, default=False, help="Before deleting model, ablate learned GQA gates vs all-ones & static calibration means")
     return p.parse_args()
 
 
@@ -791,6 +795,7 @@ def build_natural_code_recall_probes(
     split: str = "test",  # "dev" (odd doc_ids) | "test" (even doc_ids) — strictly disjoint!
     max_probes: int = 80,
     seed: int = 777,
+    doc_offset: int = 0,
 ) -> list[dict[str, Any]]:
     """Hardened natural-code identifier recall (Post-Astra #003):
       - Strictly disjoint `dev` (odd docs) vs `test` (even docs) split so calibration never peeks at test!
@@ -842,6 +847,7 @@ def build_natural_code_recall_probes(
         return None
 
     probes: list[dict[str, Any]] = []
+    skipped_valid = 0
     want_rem = 1 if split == "dev" else 0
     for doc_id, doc in enumerate(docs):
         if (doc_id % 2) != want_rem:
@@ -882,6 +888,9 @@ def build_natural_code_recall_probes(
         rep_pair = _pick_matched_bigram(int(counts[t0]), doc_tok_set)
         if rep_pair is None:
             continue  # Strictly reject collision — never fall through!
+        if skipped_valid < doc_offset:
+            skipped_valid += 1
+            continue
 
         swapped = d_use.copy()
         swapped[p1] = rep_pair[0]
@@ -1047,6 +1056,14 @@ def evaluate_transfer_suite(
         comp_switch_a_hits: list[float] = []
         comp_switch_b_hits: list[float] = []
         comp_mean_nlls: list[float] = []
+        # Astra `idea_009` 3-term NLL decomposition & same-body query-sensitivity log-odds S (zero extra fwd passes!)
+        val_set = set(vocab.values)
+        val_idx_t = torch.tensor(vocab.values, dtype=torch.long, device=device)
+        nll_in_A_list: list[float] = []
+        nll_V_given_A_list: list[float] = []
+        nll_y_given_V_list: list[float] = []
+        pres_val_em_list: list[float] = []
+        ks_log_odds_S_list: list[float] = []
         bf16_nan_fallbacks = 0
 
         for ep in episodes:
@@ -1074,6 +1091,18 @@ def evaluate_transfer_suite(
             bf16_nan_fallbacks += int(fb)
             em_hits.append(1.0 if pred == tgt else 0.0)
             nlls.append(float(-lp[tgt].item()))
+            if tgt in val_set:
+                pres_vals = sorted({tok for tok in ep["input_ids"] if tok in val_set})
+                if tgt in pres_vals:
+                    log_p_A = float(torch.logsumexp(lp[val_idx_t], dim=0).item())
+                    pres_t = torch.tensor(pres_vals, dtype=torch.long, device=device)
+                    lp_pres = lp[pres_t]
+                    log_p_V = float(torch.logsumexp(lp_pres, dim=0).item())
+                    nll_in_A_list.append(-log_p_A)
+                    nll_V_given_A_list.append(-(log_p_V - log_p_A))
+                    nll_y_given_V_list.append(-(float(lp[tgt].item()) - log_p_V))
+                    best_pres_val = pres_vals[int(lp_pres.argmax().item())]
+                    pres_val_em_list.append(1.0 if best_pres_val == tgt else 0.0)
             if "last_binding_val" in ep:
                 last_bind_baseline.append(1.0 if int(ep["last_binding_val"]) == tgt else 0.0)
             if "obsolete_id" in ep:
@@ -1088,11 +1117,14 @@ def evaluate_transfer_suite(
                 tgt_b = int(ep["swap_target_id"])
                 swap_both_ok.append(1.0 if (pred == tgt and pred_b == tgt_b) else 0.0)
             if "alt_input_ids" in ep:
-                pred_alt, _, fb_a = _predict_last(ep["alt_input_ids"])
+                pred_alt, lp_alt, fb_a = _predict_last(ep["alt_input_ids"])
                 bf16_nan_fallbacks += int(fb_a)
                 tgt_alt = int(ep["alt_target_id"])
                 ks_alt_hits.append(1.0 if pred_alt == tgt_alt else 0.0)
                 ks_both_ok.append(1.0 if (pred == tgt and pred_alt == tgt_alt) else 0.0)
+                if tgt != tgt_alt:
+                    s_val = (float(lp[tgt].item()) - float(lp[tgt_alt].item())) + (float(lp_alt[tgt_alt].item()) - float(lp_alt[tgt].item()))
+                    ks_log_odds_S_list.append(s_val)
 
         k_vis = int(episodes[0].get("num_keys", 8))
         entry: dict[str, Any] = {
@@ -1130,6 +1162,16 @@ def evaluate_transfer_suite(
                 entry["key_switch_alt_em_pct"] = round(100.0 * float(np.mean(ks_alt_hits)), 2)
                 entry["key_switch_both_ok_pct"] = round(100.0 * float(np.mean(ks_both_ok)), 2)
                 entry["per_ctx_ks_both_ok"] = ks_both_ok
+        if nll_in_A_list:
+            entry["nll_in_A"] = round(float(np.mean(nll_in_A_list)), 4)
+            entry["nll_V_given_A"] = round(float(np.mean(nll_V_given_A_list)), 4)
+            entry["nll_y_given_V"] = round(float(np.mean(nll_y_given_V_list)), 4)
+            entry["present_value_em_pct"] = round(100.0 * float(np.mean(pres_val_em_list)), 2)
+            entry["per_ctx_present_value_em"] = pres_val_em_list
+            entry["per_ctx_nll_y_given_V"] = [round(x, 4) for x in nll_y_given_V_list]
+        if ks_log_odds_S_list:
+            entry["ks_log_odds_S"] = round(float(np.mean(ks_log_odds_S_list)), 4)
+            entry["per_ctx_ks_log_odds_S"] = [round(x, 4) for x in ks_log_odds_S_list]
         out_summary[cname] = entry
     return out_summary
 
@@ -1225,6 +1267,20 @@ def build_arm_config(arm_name: str) -> CrowdV17Config:
     if arm_name == "arm6_loop_global_to_local":
         base["core_gqa_window_by_loop"] = (0, 512)
         return CrowdV17Config(**base)
+    if "+" in arm_name:
+        # 2x2 Factorial Combo Arm (e.g. `arm1_gqa_gate+arm3_core_258` — Astra #006!)
+        parts = [p.strip() for p in arm_name.split("+") if p.strip()]
+        for part in parts:
+            sub = build_arm_config(part)
+            if sub.gqa_output_gate:
+                base["gqa_output_gate"] = True
+            if sub.core_gqa_layers != (4, 8):
+                base["core_gqa_layers"] = sub.core_gqa_layers
+            if sub.core_gqa_window_by_loop is not None:
+                base["core_gqa_window_by_loop"] = sub.core_gqa_window_by_loop
+            if sub.core_ffn_extra_channels is not None:
+                base["core_ffn_extra_channels"] = sub.core_ffn_extra_channels
+        return CrowdV17Config(**base)
     raise ValueError(f"Unknown arm: {arm_name!r}")
 
 
@@ -1282,6 +1338,133 @@ def evaluate_real_splits(
         mce = sum(losses) / max(1, len(losses))
         res[name] = {"ce": round(mce, 4), "ppl": round(math.exp(min(mce, 20.0)), 2)}
     return res
+
+
+@torch.no_grad()
+def evaluate_gate_ablation(
+    model: CrowdV17Anchor,
+    eval_sets: dict[str, list[torch.LongTensor]],
+    cal_batches: list[torch.LongTensor],
+    ablation_suite: dict[str, list[dict[str, Any]]],
+    vocab: RetrievalVocab,
+    device: torch.device,
+    compute_dtype: torch.dtype,
+) -> dict[str, Any]:
+    """Astra #006 Item 4: Compare learned GQA gates vs all-ones (`1.0`) vs calibration-mean static
+    per-(layer, loop, head) constants BEFORE deleting the trained model!"""
+    gated_blocks = [
+        (name, mod)
+        for name, mod in model.named_modules()
+        if getattr(mod, "o_gate_proj", None) is not None
+    ]
+    if not gated_blocks:
+        return {}
+    model.eval()
+    use_amp = device.type == "cuda" and compute_dtype in (torch.bfloat16, torch.float16)
+
+    # 1. Record empirical per-(layer, loop, head) gate means on independent calibration tokens!
+    for _, blk in gated_blocks:
+        blk._gate_override_mode = None
+        blk._gate_recorder = {}
+    for bx in cal_batches:
+        bx = bx.to(device)
+        with torch.autocast(device_type=device.type, dtype=compute_dtype, enabled=use_amp):
+            _ = model(bx, labels=None, return_logits=False, run_mtp=False)
+
+    gate_means_summary: dict[str, dict[str, list[float]]] = {}
+    for bname, blk in gated_blocks:
+        static_map: dict[int, torch.Tensor] = {}
+        layer_summary: dict[str, list[float]] = {}
+        for lidx, vecs in (blk._gate_recorder or {}).items():
+            mean_v = torch.stack(vecs, dim=0).mean(dim=0)
+            static_map[lidx] = mean_v
+            layer_summary[str(lidx)] = [round(float(x), 4) for x in mean_v.tolist()]
+        blk._gate_static_by_loop = static_map
+        blk._gate_recorder = None
+        gate_means_summary[bname] = layer_summary
+
+    def _run_mode(mode_name: str | None) -> dict[str, Any]:
+        for _, blk in gated_blocks:
+            blk._gate_override_mode = mode_name
+        real_ev = evaluate_real_splits(model, eval_sets, device, compute_dtype)
+        rec_ev = evaluate_transfer_suite(model, ablation_suite, vocab, device, compute_dtype)
+        slim_rec = {
+            k: {
+                mk: mv
+                for mk, mv in v.items()
+                if not mk.startswith("per_ctx_")
+            }
+            for k, v in rec_ev.items()
+        }
+        return {"real_val": real_ev, "recall": slim_rec}
+
+    res = {
+        "n_gated_blocks": len(gated_blocks),
+        "calibration_means": gate_means_summary,
+        "all_ones": _run_mode("ones"),
+        "static_cal_mean": _run_mode("static"),
+    }
+    for _, blk in gated_blocks:
+        blk._gate_override_mode = None
+        blk._gate_static_by_loop = None
+    return res
+
+
+def compute_2x2_interaction_table(arms: dict[str, Any]) -> dict[str, Any]:
+    """Astra #006 Item 2: Computes exact joint paired bootstrap for `I = (GP - P) - (G - B)` and
+    direct `GP vs best singleton` contrasts whenever `{B, G, P, GP}` exist."""
+    if "arm0_v17_base" not in arms or "arm1_gqa_gate" not in arms:
+        return {}
+    out: dict[str, Any] = {}
+    for gp_name in arms:
+        if "+" not in gp_name or not gp_name.startswith("arm1_gqa_gate+"):
+            continue
+        p_name = gp_name.split("+", 1)[1]
+        if p_name not in arms:
+            continue
+        B, G, P, GP = arms["arm0_v17_base"], arms["arm1_gqa_gate"], arms[p_name], arms[gp_name]
+        if not all(x.get("transfer_recall") for x in (B, G, P, GP)):
+            continue
+
+        def _boot_interaction(va: list[float], vg: list[float], vp: list[float], vgp: list[float]) -> dict[str, Any]:
+            if not (va and vg and vp and vgp) or not (len(va) == len(vg) == len(vp) == len(vgp)):
+                return {}
+            # I_i = (GP_i - P_i) - (G_i - B_i)
+            zeros = [0.0] * len(va)
+            inter = [(vgp[i] - vp[i]) - (vg[i] - va[i]) for i in range(len(va))]
+            return {
+                "I_boot": paired_bootstrap_ci(zeros, inter),
+                "GP_minus_G": paired_bootstrap_ci(vg, vgp),
+                "GP_minus_P": paired_bootstrap_ci(vp, vgp),
+            }
+
+        block: dict[str, Any] = {}
+        for cond, key in [
+            ("L1024_K8_comp_2x2", "per_ctx_nll"),
+            ("L1024_K8_comp_2x2", "per_ctx_comp_all4"),
+            ("L1024_K8_overwrite", "per_ctx_nll"),
+            ("L1024_K8_overwrite", "per_ctx_ks_both_ok"),
+            ("L1024_K8_far_broad", "per_ctx_nll"),
+            ("L4096_K8_PRIMARY", "per_ctx_nll"),
+            ("L4096_K8_PRIMARY", "per_ctx_nll_y_given_V"),
+            ("L4096_K8_PRIMARY", "per_ctx_ks_log_odds_S"),
+        ]:
+            va = B["transfer_recall"].get(cond, {}).get(key, [])
+            vg = G["transfer_recall"].get(cond, {}).get(key, [])
+            vp = P["transfer_recall"].get(cond, {}).get(key, [])
+            vgp = GP["transfer_recall"].get(cond, {}).get(key, [])
+            res_b = _boot_interaction(va, vg, vp, vgp)
+            if res_b:
+                block[f"{cond}__{key}"] = res_b
+        if all(x.get("natural_code_recall", {}).get("n_docs", 0) > 0 for x in (B, G, P, GP)):
+            block["code_delta_nll_span"] = _boot_interaction(
+                B["natural_code_recall"]["per_doc_delta_span"],
+                G["natural_code_recall"]["per_doc_delta_span"],
+                P["natural_code_recall"]["per_doc_delta_span"],
+                GP["natural_code_recall"]["per_doc_delta_span"],
+            )
+        out[gp_name] = block
+    return out
 
 
 def compute_paired_bootstrap_table(arms: dict[str, Any]) -> dict[str, Any]:
@@ -1358,6 +1541,9 @@ def run_merge_mode(args: argparse.Namespace) -> None:
             merged["merged_from"].append(str(p))
     assert merged is not None
     merged["paired_bootstrap_vs_base"] = compute_paired_bootstrap_table(merged["arms"])
+    inter_tbl = compute_2x2_interaction_table(merged["arms"])
+    if inter_tbl:
+        merged["factorial_2x2_interactions"] = inter_tbl
     tag = f"_{args.out_tag}" if args.out_tag else ""
     out_dir = Path(args.out_dir) / f"merged_tok{args.total_tokens // 1_000_000}m_{args.optimizer}_s{args.seed}{tag}"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1388,7 +1574,8 @@ def main() -> None:
     filler_train_mm = np.memmap(str(data_dir / "general_train.bin"), dtype=np.uint16, mode="r")
     filler_val_mm = np.memmap(str(data_dir / "general_val.bin"), dtype=np.uint16, mode="r")
 
-    eval_rng = np.random.default_rng(args.seed + 55555)
+    eff_eval_seed = args.seed if args.eval_seed < 0 else args.eval_seed
+    eval_rng = np.random.default_rng(eff_eval_seed + 55555)
     dev_suite = {
         "dev_2k_short128_seen_delim": [build_exchangeable_episode(vocab, filler_val_mm, eval_rng, 128, 2, (20, 100), "standard", False, "eval") for _ in range(args.eval_contexts)],
         "dev_8k_near256_seen_delim": [build_exchangeable_episode(vocab, filler_val_mm, eval_rng, 256, 8, (60, 200), "standard", False, "eval") for _ in range(args.eval_contexts)],
@@ -1425,7 +1612,13 @@ def main() -> None:
 
     # Strictly disjoint code docs: `dev_calibrate` uses odd docs ONLY, `sweep` uses even docs ONLY!
     code_split = "dev" if args.mode == "dev_calibrate" else "test"
-    code_probes = build_natural_code_recall_probes(data_dir / "code_val.bin", split=code_split, max_probes=80, seed=args.seed + 777)
+    code_probes = build_natural_code_recall_probes(
+        data_dir / "code_val.bin",
+        split=code_split,
+        max_probes=80,
+        seed=eff_eval_seed + 777,
+        doc_offset=args.code_doc_offset,
+    )
     manifest_hash = compute_eval_manifest_hash(dev_suite, transfer_suite, code_probes)
     print(
         f"=== Track 1B/1C Manifest {manifest_hash[:12]} | mode={args.mode} | code_split={code_split} ({len(code_probes)} probes) | "
@@ -1451,7 +1644,11 @@ def main() -> None:
     tok_per_step = tok_per_micro * args.grad_accum
     total_steps = max(1, args.total_tokens // tok_per_step)
     mid_step = max(1, total_steps // 2)
-    ckpt_steps = sorted({max(1, total_steps // 4), mid_step, max(1, (3 * total_steps) // 4), total_steps})
+    ckpt_set = {max(1, total_steps // 4), mid_step, max(1, (3 * total_steps) // 4), total_steps}
+    if args.dense_ce_milestones and args.total_tokens >= 12_000_000:
+        for m_tok in range(12_000_000, args.total_tokens + 1, 1_000_000):
+            ckpt_set.add(min(total_steps, max(1, int(round(m_tok / float(tok_per_step))))))
+    ckpt_steps = sorted(ckpt_set)
 
     all_results: dict[str, Any] = {
         "config": vars(args),
@@ -1631,6 +1828,29 @@ def main() -> None:
                     flush=True,
                 )
 
+            gate_ablation_res = None
+            if args.gate_ablation and cfg.gqa_output_gate:
+                cal_stream = Uint16ShardStream(data_dir / "general_val.bin", seq_len=args.seq_len, seed=12345)
+                cal_batches = cal_stream.sequential_batches(args.batch_size, max_batches=6)
+                abl_suite = {
+                    "dev_8k_near256_seen_delim": dev_suite["dev_8k_near256_seen_delim"],
+                    "dev_8k_comp_2x2": dev_suite["dev_8k_comp_2x2"],
+                    "L1024_K8_comp_2x2": transfer_suite["L1024_K8_comp_2x2"],
+                    "L1024_K8_overwrite": transfer_suite["L1024_K8_overwrite"],
+                    "L4096_K8_PRIMARY": transfer_suite["L4096_K8_PRIMARY"],
+                }
+                gate_ablation_res = evaluate_gate_ablation(model, eval_sets, cal_batches, abl_suite, vocab, device, compute_dtype)
+                print(
+                    f"  -> GATE ABLATION [{arm_name}]: "
+                    f"ones gen={gate_ablation_res['all_ones']['real_val']['general']['ce']:.4f} "
+                    f"code={gate_ablation_res['all_ones']['real_val']['code']['ce']:.4f} "
+                    f"comp2x2={gate_ablation_res['all_ones']['recall']['dev_8k_comp_2x2']['comp_all4_em_pct']}% | "
+                    f"static gen={gate_ablation_res['static_cal_mean']['real_val']['general']['ce']:.4f} "
+                    f"code={gate_ablation_res['static_cal_mean']['real_val']['code']['ce']:.4f} "
+                    f"comp2x2={gate_ablation_res['static_cal_mean']['recall']['dev_8k_comp_2x2']['comp_all4_em_pct']}%",
+                    flush=True,
+                )
+
             all_results["arms"][arm_name] = {
                 "param_breakdown": p_info,
                 "init_stats": init_stats,
@@ -1643,6 +1863,7 @@ def main() -> None:
                 "dev_recall": dev_res,
                 "transfer_recall": transfer_res,
                 "natural_code_recall": code_recall_res,
+                "gate_ablation": gate_ablation_res,
             }
             (out_dir / "results.json").write_text(json.dumps(all_results, indent=2), encoding="utf-8")
             del model, opt
@@ -1653,8 +1874,14 @@ def main() -> None:
         boot_table = compute_paired_bootstrap_table(all_results["arms"])
         if boot_table:
             all_results["paired_bootstrap_vs_base"] = boot_table
+        inter_table = compute_2x2_interaction_table(all_results["arms"])
+        if inter_table:
+            all_results["factorial_2x2_interactions"] = inter_table
+        if boot_table or inter_table:
             (out_dir / "results.json").write_text(json.dumps(all_results, indent=2), encoding="utf-8")
             print("\n=== PAIRED BOOTSTRAP VS ARM0 ===", json.dumps(boot_table, indent=2), flush=True)
+            if inter_table:
+                print("\n=== 2x2 FACTORIAL INTERACTIONS I=(GP-P)-(G-B) ===", json.dumps(inter_table, indent=2), flush=True)
 
     print(f"\n=== SAVED TRACK 1B/1C RESULTS TO {out_dir / 'results.json'} ===", flush=True)
 

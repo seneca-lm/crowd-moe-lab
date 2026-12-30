@@ -875,6 +875,110 @@ def test_18_arch_recall_no_shortcut_invariants() -> None:
     print("[PASS 18] Track 1B/1C Anti-Shortcut Recall Invariants (off-lattice, key-switch, parser, packed disjoint, last-logits) OK")
 
 
+def test_19_idea009_nll_decomp_combo_init_and_gate_override():
+    """Verifies Astra idea_009 3-term NLL identity, key-blind S==0, combo arm shared init, and gate ablation override."""
+    import math
+    from bench.run_v18_arch_recall_lab import (
+        RetrievalVocab,
+        build_arm_config,
+        build_exchangeable_episode,
+        copy_common_weights_by_name,
+        evaluate_transfer_suite,
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tok_bin = Path(tmp) / "gen.bin"
+        rng_tok = np.random.default_rng(19)
+        arr = np.repeat(np.arange(100, 450, dtype=np.uint16), 300)
+        rng_tok.shuffle(arr)
+        arr.tofile(tok_bin)
+        vocab = RetrievalVocab(tok_bin)
+
+    rng = np.random.default_rng(1901)
+    filler = rng.integers(1000, 5000, size=50000, dtype=np.uint16)
+    eps = [build_exchangeable_episode(vocab, filler, rng, 128, 4, (20, 96), "standard", False, "eval") for _ in range(4)]
+
+    # Build a tiny model whose vocab covers all token IDs in eps
+    max_tok = max(max(ep["input_ids"]) for ep in eps)
+    max_tok = max(max_tok, max(vocab.values), vocab.missing_tok) + 16
+    cfg = CrowdV17Config.tiny_test(vocab_size=max_tok)
+    cfg.gqa_output_gate = True
+    m = CrowdV17Anchor(cfg).eval()
+    res = evaluate_transfer_suite(m, {"toy": eps}, vocab, torch.device("cpu"), torch.float32)["toy"]
+    # Exact 3-term NLL identity: nll_in_A + nll_V_given_A + nll_y_given_V == answer_nll
+    decomp_sum = res["nll_in_A"] + res["nll_V_given_A"] + res["nll_y_given_V"]
+    assert abs(decomp_sum - res["answer_nll"]) < 2e-3, f"3-term NLL mismatch: {decomp_sum} vs {res['answer_nll']}"
+    assert "ks_log_odds_S" in res and "present_value_em_pct" in res
+
+    # Gate override "ones" MUST match Wg == 0 exactly!
+    x = torch.randint(0, max_tok, (1, 16))
+    for mod in m.modules():
+        if getattr(mod, "o_gate_proj", None) is not None:
+            torch.nn.init.zeros_(mod.o_gate_proj.weight)
+    with torch.no_grad():
+        l_zero = m(x, return_logits=True, run_mtp=False).logits
+    for mod in m.modules():
+        if getattr(mod, "o_gate_proj", None) is not None:
+            torch.nn.init.normal_(mod.o_gate_proj.weight, std=0.5)
+            mod._gate_override_mode = "ones"
+    with torch.no_grad():
+        l_ones = m(x, return_logits=True, run_mtp=False).logits
+    assert float((l_zero - l_ones).abs().max().item()) < 1e-6, "Gate override 'ones' failed to match Wg==0!"
+
+    # Combo arm `arm1_gqa_gate+arm4_core_258_matched_cap` MUST share exact reinitialized FFN tensors with `arm4`!
+    cfg_b = build_arm_config("arm0_v17_base")
+    cfg_p = build_arm_config("arm4_core_258_matched_cap")
+    cfg_gp = build_arm_config("arm1_gqa_gate+arm4_core_258_matched_cap")
+    assert cfg_gp.gqa_output_gate is True and cfg_gp.core_gqa_layers == (2, 5, 8)
+    assert cfg_gp.core_ffn_extra_channels == cfg_p.core_ffn_extra_channels
+    # Shrink hidden/vocab just to test name-hashed copy_common_weights_by_name quickly
+    for c in (cfg_b, cfg_p, cfg_gp):
+        c.vocab_size = 128
+        c.hidden_size = 32
+        c.intermediate_size = 64
+        c.num_attention_heads = 4
+        c.num_key_value_heads = 2
+        c.head_dim = 8
+        c.engram_buckets = 64
+        c.engram_dim = 16
+        if c.core_ffn_extra_channels is not None:
+            c.core_ffn_extra_channels = (8, 8, 8, 4, 4, 4, 4, 4)
+    torch.manual_seed(19)
+    base_sd = CrowdV17Anchor(cfg_b).state_dict()
+    mp = CrowdV17Anchor(cfg_p)
+    mgp = CrowdV17Anchor(cfg_gp)
+    copy_common_weights_by_name(mp, base_sd, seed=2042)
+    copy_common_weights_by_name(mgp, base_sd, seed=2042)
+    for k, vp in mp.state_dict().items():
+        assert torch.equal(vp, mgp.state_dict()[k]), f"Combo GP tensor '{k}' diverged from partner P!"
+    print("[PASS 19] Astra idea_009 3-Term NLL Identity + Gate Override + 2x2 Combo Shared Init OK")
+
+
+def test_20_cg_verify_norm_ratio_and_late_replay_probes():
+    """Verifies Track 1A cg-verify Layer-1 norm ratio helper & late nonzero-checkout replay selection."""
+    from bench.run_v18_muon_paired_controls import (
+        _cg_verify_norm_ratio_check,
+        _select_replay_rounds,
+        build_schedule_for_profile,
+    )
+
+    # Zero-initialized router bias taking 0.0144 step -> denom = sqrt(1)*0.02 = 0.02 -> ratio = 0.72 > 0.35 -> REJECT!
+    base_w = {"core_0.router.bias": torch.zeros(1), "core_0.up_proj": torch.ones(4, 4) * 0.5}
+    delta_bad = {"core_0.router.bias": torch.tensor([0.0144]), "core_0.up_proj": torch.ones(4, 4) * 0.01}
+    chk = _cg_verify_norm_ratio_check(delta_bad, base_w, max_ratio_limit=0.35)
+    assert chk["would_reject_035"] is True and abs(chk["worst_router_bias_ratio"] - 0.72) < 1e-4
+
+    delta_ok = {"core_0.router.bias": torch.tensor([0.005]), "core_0.up_proj": torch.ones(4, 4) * 0.01}
+    chk_ok = _cg_verify_norm_ratio_check(delta_ok, base_w, max_ratio_limit=0.35)
+    assert chk_ok["would_reject_035"] is False and abs(chk_ok["worst_router_bias_ratio"] - 0.25) < 1e-4
+
+    sched, hs = build_schedule_for_profile("rust_v2_8", 48, seed=137)
+    assert hs == 3.0 and max(ev["lag"] for ev in sched) <= 8
+    probes = _select_replay_rounds(sched)
+    assert any(r >= 20 and sched[r]["checkout_step"] > 0 and sched[r]["lag"] > 0 for r in probes), f"No late nonzero checkout probe in {probes}"
+    print("[PASS 20] Track 1A cg-verify Layer-1 Ratio Probe + Late Nonzero-Checkout Replay Selection OK")
+
+
 def main() -> None:
     test_1_meta_1b_and_hybrid_math()
     test_2_step0_bit_identity()
@@ -894,7 +998,9 @@ def main() -> None:
     test_16_muon_normuon_and_outer_invariants()
     test_17_v18_gqa_gate_and_sliding_window_parity()
     test_18_arch_recall_no_shortcut_invariants()
-    print("\nALL 18 CROWD-MOE-LAB INVARIANT TESTS PASSED!")
+    test_19_idea009_nll_decomp_combo_init_and_gate_override()
+    test_20_cg_verify_norm_ratio_and_late_replay_probes()
+    print("\nALL 20 CROWD-MOE-LAB INVARIANT TESTS PASSED!")
 
 
 if __name__ == "__main__":

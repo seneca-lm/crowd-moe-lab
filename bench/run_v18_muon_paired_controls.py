@@ -90,6 +90,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--include-fresh-damped", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--include-outer-arms", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--arms-filter", type=str, default="", help="Optional comma-separated subset of arm names to run")
+    p.add_argument("--outer-arms-filter", type=str, default="", help="Optional comma-separated subset of outer arm names to run")
     p.add_argument("--run-tag", type=str, default="", help="Unique run subdir tag (auto-generated if empty)")
     p.add_argument("--device", type=str, default="cuda:0")
     p.add_argument("--gpu-lock-dir", type=str, default="/home/drluc/seneca-v17-falcon")
@@ -167,12 +168,13 @@ def _lag_histogram(schedule: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _select_replay_rounds(schedule: list[dict[str, Any]]) -> set[int]:
-    """Selects stratified probe rounds across lag buckets `0`, `1-2`, `3-11`, `>=12` (up to 2 each)."""
+    """Selects stratified early + late nonzero-checkout probe rounds across lag buckets `0`, `1-2`, `3-11`, `>=12`."""
     chosen: set[int] = set()
     counts = {"0": 0, "1_2": 0, "3_11": 0, "12p": 0}
-    # Start after round 2 except lag 0 sanity at round 0
+    late_counts = {"1_2": 0, "3_11": 0, "12p": 0}
     for r_idx, ev in enumerate(schedule):
         lag = int(ev["lag"])
+        co = int(ev["checkout_step"])
         bk = "0" if lag == 0 else ("1_2" if lag <= 2 else ("3_11" if lag <= 11 else "12p"))
         if bk == "0" and r_idx > 0 and counts[bk] < 2:
             chosen.add(r_idx)
@@ -180,9 +182,53 @@ def _select_replay_rounds(schedule: list[dict[str, Any]]) -> set[int]:
         elif bk != "0" and r_idx >= 6 and counts[bk] < 2:
             chosen.add(r_idx)
             counts[bk] += 1
+        # Astra #006: also probe late nonzero checkouts (r>=20, co>0) so checkout isn't initial state!
+        if bk != "0" and r_idx >= 20 and co > 0 and late_counts[bk] < 2 and r_idx not in chosen:
+            chosen.add(r_idx)
+            late_counts[bk] += 1
     if schedule:
         chosen.add(0)
     return chosen
+
+
+def _cg_verify_norm_ratio_check(
+    delta: dict[str, torch.Tensor],
+    base_w: dict[str, torch.Tensor],
+    max_ratio_limit: float = 0.35,
+) -> dict[str, Any]:
+    """Mirrors `cg-verify/src/lib.rs:481-501` exact Layer-1 per-tensor norm-ratio check."""
+    worst_ratio = 0.0
+    worst_key = ""
+    worst_router_bias = 0.0
+    worst_matrix = 0.0
+    n_exceed = 0
+    for k, dt in delta.items():
+        if k not in base_w:
+            continue
+        w = base_w[k].float()
+        d = dt.float()
+        d_norm = float(d.pow(2).sum().sqrt().item())
+        w_norm = float(w.pow(2).sum().sqrt().item())
+        denom = max(w_norm, math.sqrt(float(w.numel())) * 0.02)
+        ratio = d_norm / max(denom, 1e-12)
+        limit = max_ratio_limit * (10.0 if k == "engram.table.weight" else 1.0)
+        if ratio > worst_ratio:
+            worst_ratio = ratio
+            worst_key = k
+        if "router.bias" in k and ratio > worst_router_bias:
+            worst_router_bias = ratio
+        if _is_proj_matrix_key(k, dt) and ratio > worst_matrix:
+            worst_matrix = ratio
+        if ratio > limit:
+            n_exceed += 1
+    return {
+        "worst_ratio": round(worst_ratio, 5),
+        "worst_key": worst_key,
+        "worst_router_bias_ratio": round(worst_router_bias, 5),
+        "worst_matrix_ratio": round(worst_matrix, 5),
+        "would_reject_035": n_exceed > 0,
+        "n_tensors_exceed_035": n_exceed,
+    }
 
 
 def _is_proj_matrix_key(k: str, t: torch.Tensor) -> bool:
@@ -488,6 +534,11 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, compute_d
         unchanged_samples: list[float] = []
         drift_cos_buckets: dict[str, list[float]] = {"0_2": [], "3_11": [], "12p": []}
         replay_probes: dict[str, list[dict[str, Any]]] = {"0": [], "1_2": [], "3_11": [], "12p": []}
+        cg_verify_reject_rounds = 0
+        cg_verify_worst_ratio = 0.0
+        cg_verify_worst_key = ""
+        cg_verify_worst_router_bias = 0.0
+        cg_verify_worst_matrix = 0.0
         train_opt_s = 0.0
         t0 = time.perf_counter()
         eval_ckpts = {args.rounds // 3, (2 * args.rounds) // 3, args.rounds}
@@ -526,6 +577,18 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, compute_d
             if r_idx in (0, 1, args.rounds // 2, args.rounds - 1):
                 rms_log.append(_matrix_delta_rms(delta_clean))
 
+            # Exact `cg-verify` Layer-1 admission norm-ratio telemetry (Astra #006!)
+            ver_chk = _cg_verify_norm_ratio_check(delta_clean, base_w)
+            if ver_chk["would_reject_035"]:
+                cg_verify_reject_rounds += 1
+            if ver_chk["worst_ratio"] > cg_verify_worst_ratio:
+                cg_verify_worst_ratio = ver_chk["worst_ratio"]
+                cg_verify_worst_key = ver_chk["worst_key"]
+            if ver_chk["worst_router_bias_ratio"] > cg_verify_worst_router_bias:
+                cg_verify_worst_router_bias = ver_chk["worst_router_bias_ratio"]
+            if ver_chk["worst_matrix_ratio"] > cg_verify_worst_matrix:
+                cg_verify_worst_matrix = ver_chk["worst_matrix_ratio"]
+
             # Stratified True `cos(stale_packet, fresh_packet)` Replay Probe (outside train_opt_s!)
             if do_replay_probes and regime == "async" and r_idx in replay_rounds:
                 fresh_delta, _, _, _ = _run_local_steps(
@@ -534,12 +597,14 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, compute_d
                     matrix_adam_lr=cur_matrix_adam_lr,
                 )
                 cos_sf, ratio_sf, n_act = _pooled_cos_and_ratio(delta_clean, fresh_delta)
+                rel_err_sf = round(math.sqrt(max(0.0, 1.0 + ratio_sf * ratio_sf - 2.0 * ratio_sf * cos_sf)), 5)
                 drift_map = {k: (master[k] - base_w[k]) for k in base_w}
                 cos_sd, _, _ = _pooled_cos_and_ratio(delta_clean, drift_map)
                 bk = "0" if eff_lag == 0 else ("1_2" if eff_lag <= 2 else ("3_11" if eff_lag <= 11 else "12p"))
                 replay_probes[bk].append({
-                    "round": r_idx, "lag": eff_lag, "cos_stale_fresh": cos_sf,
-                    "norm_ratio_stale_fresh": ratio_sf, "cos_stale_drift": cos_sd, "active_mats": n_act,
+                    "round": r_idx, "checkout_step": co, "lag": eff_lag,
+                    "cos_stale_fresh": cos_sf, "norm_ratio_stale_fresh": ratio_sf,
+                    "rel_packet_err": rel_err_sf, "cos_stale_drift": cos_sd, "active_mats": n_act,
                 })
 
             # Compute damped packet (explicitly bypassing zero-drift shortcut for `fresh_damped`!)
@@ -629,6 +694,14 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, compute_d
             "unchanged_nonzero_grad_fracs": unchanged_samples,
             "drift_cos_buckets": {bk: {"n": len(vs), "mean": round(sum(vs) / len(vs), 4) if vs else None} for bk, vs in drift_cos_buckets.items()},
             "replay_stale_vs_fresh": replay_probes if do_replay_probes and regime == "async" else None,
+            "cg_verify_admission_stats": {
+                "would_reject_035_rounds": cg_verify_reject_rounds,
+                "total_rounds": len(schedule),
+                "worst_ratio": cg_verify_worst_ratio,
+                "worst_key": cg_verify_worst_key,
+                "worst_router_bias_ratio": cg_verify_worst_router_bias,
+                "worst_matrix_ratio": cg_verify_worst_matrix,
+            },
         }
 
     results: dict[str, Any] = {
@@ -668,6 +741,7 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, compute_d
         ("adamw_fresh", "adamw", False),
         ("adamw_carried", "adamw", True),
         ("muon_fresh", "muon", False),
+        ("normuon_fresh", "normuon", False),
         ("muon_carried", "muon", True),
         ("normuon_carried", "normuon", True),
     ]
@@ -681,7 +755,7 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, compute_d
         for reg in regimes:
             arm_pair[reg] = _run_one_regime(
                 f"{arm_name}_{reg}", mode, use_carry, reg,
-                do_replay_probes=(reg == "async" and arm_name in ("adamw_fresh", "muon_fresh", "normuon_carried")),
+                do_replay_probes=(reg == "async" and arm_name in ("adamw_fresh", "muon_fresh", "normuon_fresh", "normuon_carried")),
             )
         results["arms"][arm_name] = arm_pair
         sync_ce = arm_pair["sync"]["final"]["dom_ce"]
@@ -712,9 +786,13 @@ def _run_1b_moe_paired(args: argparse.Namespace, device: torch.device, compute_d
             ("adamw_fresh_outer_muon_ns", "adamw", False, "async", "outer_muon_ns"),
             ("muon_fresh_outer_mom_no_ns", "muon", False, "async", "outer_mom_no_ns"),
             ("muon_fresh_outer_muon_ns", "muon", False, "async", "outer_muon_ns"),
+            ("normuon_fresh_outer_mom_no_ns", "normuon", False, "async", "outer_mom_no_ns"),
             ("normuon_carried_outer_mom_no_ns", "normuon", True, "async", "outer_mom_no_ns"),
             ("normuon_carried_outer_muon_ns", "normuon", True, "async", "outer_muon_ns"),
         ]
+        if args.outer_arms_filter:
+            allow_o = {s.strip() for s in args.outer_arms_filter.split(",") if s.strip()}
+            outer_specs = [x for x in outer_specs if x[0] in allow_o]
         for o_name, mode, use_carry, regime, o_mode in outer_specs:
             results["outer_arms"][o_name] = _run_one_regime(o_name, mode, use_carry, regime, outer_mode=o_mode)
 
@@ -897,6 +975,10 @@ def _run_85m_dense_paired(args: argparse.Namespace, device: torch.device, comput
         curve = []
         rms_log = []
         replay_probes: dict[str, list[dict[str, Any]]] = {"0": [], "1_2": [], "3_11": [], "12p": []}
+        cg_verify_reject_rounds = 0
+        cg_verify_worst_ratio = 0.0
+        cg_verify_worst_key = ""
+        cg_verify_worst_matrix = 0.0
         eval_ckpts = {n_rounds // 2, n_rounds}
 
         for r_idx, ev_item in enumerate(schedule):
@@ -913,15 +995,26 @@ def _run_85m_dense_paired(args: argparse.Namespace, device: torch.device, comput
             if r_idx in (0, 5, n_rounds - 1):
                 rms_log.append(_matrix_delta_rms(delta_clean))
 
+            ver_chk = _cg_verify_norm_ratio_check(delta_clean, base_w)
+            if ver_chk["would_reject_035"]:
+                cg_verify_reject_rounds += 1
+            if ver_chk["worst_ratio"] > cg_verify_worst_ratio:
+                cg_verify_worst_ratio = ver_chk["worst_ratio"]
+                cg_verify_worst_key = ver_chk["worst_key"]
+            if ver_chk["worst_matrix_ratio"] > cg_verify_worst_matrix:
+                cg_verify_worst_matrix = ver_chk["worst_matrix_ratio"]
+
             if do_replay_probes and regime == "async" and r_idx in replay_rounds:
                 fresh_delta, _, _, _ = _run_dense_local(master, mode, mult, round_batches[r_idx], rng_seed, lr_mult=lr_mult)
                 cos_sf, ratio_sf, n_act = _pooled_cos_and_ratio(delta_clean, fresh_delta)
+                rel_err_sf = round(math.sqrt(max(0.0, 1.0 + ratio_sf * ratio_sf - 2.0 * ratio_sf * cos_sf)), 5)
                 drift_map = {k: (master[k] - base_w[k]) for k in base_w}
                 cos_sd, _, _ = _pooled_cos_and_ratio(delta_clean, drift_map)
                 bk = "0" if eff_lag == 0 else ("1_2" if eff_lag <= 2 else ("3_11" if eff_lag <= 11 else "12p"))
                 replay_probes[bk].append({
-                    "round": r_idx, "lag": eff_lag, "cos_stale_fresh": cos_sf,
-                    "norm_ratio_stale_fresh": ratio_sf, "cos_stale_drift": cos_sd, "active_mats": n_act,
+                    "round": r_idx, "checkout_step": co, "lag": eff_lag,
+                    "cos_stale_fresh": cos_sf, "norm_ratio_stale_fresh": ratio_sf,
+                    "rel_packet_err": rel_err_sf, "cos_stale_drift": cos_sd, "active_mats": n_act,
                 })
 
             w_damp = 1.0 if regime == "sync" else (0.5 ** (float(max(0, eff_lag)) / max(1e-6, half_steps)))
@@ -979,6 +1072,13 @@ def _run_85m_dense_paired(args: argparse.Namespace, device: torch.device, comput
             "final": curve[-1],
             "matrix_delta_rms_samples": rms_log,
             "replay_stale_vs_fresh": replay_probes if do_replay_probes and regime == "async" else None,
+            "cg_verify_admission_stats": {
+                "would_reject_035_rounds": cg_verify_reject_rounds,
+                "total_rounds": len(schedule),
+                "worst_ratio": cg_verify_worst_ratio,
+                "worst_key": cg_verify_worst_key,
+                "worst_matrix_ratio": cg_verify_worst_matrix,
+            },
         }
 
     results: dict[str, Any] = {
@@ -1056,6 +1156,9 @@ def _run_85m_dense_paired(args: argparse.Namespace, device: torch.device, comput
             ("dense_normuon_outer_mom_no_ns", "normuon", "async", "outer_mom_no_ns"),
             ("dense_normuon_outer_muon_ns", "normuon", "async", "outer_muon_ns"),
         ]
+        if args.outer_arms_filter:
+            allow_o = {s.strip() for s in args.outer_arms_filter.split(",") if s.strip()}
+            outer_specs = [x for x in outer_specs if x[0] in allow_o]
         for o_name, mode, reg, o_mode in outer_specs:
             results["outer_arms"][o_name] = _run_dense_regime(o_name, mode, reg, outer_mode=o_mode)
 

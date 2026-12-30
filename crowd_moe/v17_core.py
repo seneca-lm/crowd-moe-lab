@@ -578,6 +578,9 @@ class CrowdV17Block(nn.Module):
             self.k_norm = RMSNorm(self.head_dim, eps=cfg.rms_norm_eps) if cfg.qk_norm else None
             self.v_res_alpha = nn.Parameter(torch.tensor(0.5)) if self.accept_value_residual else None
             self.o_gate_proj = nn.Linear(cfg.hidden_size, self.num_heads, bias=False) if cfg.gqa_output_gate else None
+        self._gate_override_mode: str | None = None
+        self._gate_static_by_loop: dict[int, torch.Tensor] | None = None
+        self._gate_recorder: dict[int, list[torch.Tensor]] | None = None
 
         inter_dim = int(cfg.intermediate_size if ffn_intermediate_override is None else ffn_intermediate_override)
         self.gate_proj = nn.Linear(cfg.hidden_size, inter_dim, bias=False)
@@ -678,8 +681,18 @@ class CrowdV17Block(nn.Module):
 
             if self.o_gate_proj is not None:
                 # Identity-Init per-head scalar output gate: 2 * sigmoid(h @ Wg); at Wg=0, 2*sigmoid(0) == 1.0 exactly!
-                g_head = (2.0 * torch.sigmoid(self.o_gate_proj(h))).transpose(1, 2).unsqueeze(-1).to(attn.dtype)
-                attn = attn * g_head
+                if self._gate_override_mode == "ones":
+                    pass  # g_head == 1.0 identically (ablation: remove learned gate at inference)
+                elif self._gate_override_mode == "static" and self._gate_static_by_loop is not None:
+                    g_vec = self._gate_static_by_loop.get(loop_idx)
+                    if g_vec is not None:
+                        attn = attn * g_vec.to(device=attn.device, dtype=attn.dtype).view(1, self.num_heads, 1, 1)
+                else:
+                    g_val = 2.0 * torch.sigmoid(self.o_gate_proj(h))  # [B, T, H]
+                    if self._gate_recorder is not None:
+                        self._gate_recorder.setdefault(loop_idx, []).append(g_val.detach().float().mean(dim=(0, 1)).cpu())
+                    g_head = g_val.transpose(1, 2).unsqueeze(-1).to(attn.dtype)
+                    attn = attn * g_head
 
             x = x + self.o_proj(attn.transpose(1, 2).contiguous().view(b, t, self.num_heads * self.head_dim))
 
