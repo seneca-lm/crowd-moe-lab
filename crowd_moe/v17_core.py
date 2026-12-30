@@ -683,14 +683,30 @@ class CrowdV17Block(nn.Module):
                 # Identity-Init per-head scalar output gate: 2 * sigmoid(h @ Wg); at Wg=0, 2*sigmoid(0) == 1.0 exactly!
                 if self._gate_override_mode == "ones":
                     pass  # g_head == 1.0 identically (ablation: remove learned gate at inference)
-                elif self._gate_override_mode == "static" and self._gate_static_by_loop is not None:
-                    g_vec = self._gate_static_by_loop.get(loop_idx)
-                    if g_vec is not None:
-                        attn = attn * g_vec.to(device=attn.device, dtype=attn.dtype).view(1, self.num_heads, 1, 1)
+                elif self._gate_override_mode == "static":
+                    assert self._gate_static_by_loop is not None and loop_idx in self._gate_static_by_loop, (
+                        f"Missing static gate mean for loop_idx={loop_idx} (never silently fall back to 1.0!)"
+                    )
+                    g_vec = self._gate_static_by_loop[loop_idx]
+                    attn = attn * g_vec.to(device=attn.device, dtype=attn.dtype).view(1, self.num_heads, 1, 1)
                 else:
                     g_val = 2.0 * torch.sigmoid(self.o_gate_proj(h))  # [B, T, H]
                     if self._gate_recorder is not None:
-                        self._gate_recorder.setdefault(loop_idx, []).append(g_val.detach().float().mean(dim=(0, 1)).cpu())
+                        # Record BOTH unweighted sum(g) AND Astra idea_010 activation-weighted sum(g*||a||^2) / sum(||a||^2)
+                        g_bht = g_val.detach().float().transpose(1, 2)  # [B, H, T]
+                        a_sq = attn.detach().float().pow(2).sum(dim=-1)  # [B, H, T]
+                        rec = self._gate_recorder.get(loop_idx)
+                        g_sum = g_bht.sum(dim=(0, 2)).cpu()
+                        n_tok = float(g_bht.shape[0] * g_bht.shape[2])
+                        gw_sum = (g_bht * a_sq).sum(dim=(0, 2)).cpu()
+                        w_sum = a_sq.sum(dim=(0, 2)).cpu()
+                        if rec is None:
+                            self._gate_recorder[loop_idx] = [g_sum, n_tok, gw_sum, w_sum]
+                        else:
+                            rec[0] = rec[0] + g_sum
+                            rec[1] = rec[1] + n_tok
+                            rec[2] = rec[2] + gw_sum
+                            rec[3] = rec[3] + w_sum
                     g_head = g_val.transpose(1, 2).unsqueeze(-1).to(attn.dtype)
                     attn = attn * g_head
 

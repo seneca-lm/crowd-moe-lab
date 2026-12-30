@@ -80,9 +80,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--merge-dirs", nargs="*", default=[], help="For --mode merge: list of shard dirs to verify & merge")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--eval-seed", type=int, default=-1, help="Decoupled eval RNG seed (-1 = match --seed for backwards-compat manifest)")
-    p.add_argument("--code-doc-offset", type=int, default=0, help="Skip first N qualifying even/odd code docs for fresh disjoint panel")
+    p.add_argument("--code-doc-offset", type=int, default=0, help="Skip first N qualifying even/odd code docs")
+    p.add_argument("--exclude-code-doc-ids-from", type=str, default="", help="Optional prior results.json whose code_probe_doc_ids are strictly excluded for disjoint second panel (Astra idea_010!)")
     p.add_argument("--dense-ce-milestones", action=argparse.BooleanOptionalAction, default=False, help="Log real val CE every 1M tokens from 12M..20M for honest crossing")
-    p.add_argument("--gate-ablation", action=argparse.BooleanOptionalAction, default=False, help="Before deleting model, ablate learned GQA gates vs all-ones & static calibration means")
+    p.add_argument("--gate-ablation", action=argparse.BooleanOptionalAction, default=False, help="Before deleting model, ablate learned GQA gates vs all-ones, static mean, and MSE-optimal activation-weighted c*")
     return p.parse_args()
 
 
@@ -796,6 +797,7 @@ def build_natural_code_recall_probes(
     max_probes: int = 80,
     seed: int = 777,
     doc_offset: int = 0,
+    exclude_doc_ids: set[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Hardened natural-code identifier recall (Post-Astra #003):
       - Strictly disjoint `dev` (odd docs) vs `test` (even docs) split so calibration never peeks at test!
@@ -851,6 +853,8 @@ def build_natural_code_recall_probes(
     want_rem = 1 if split == "dev" else 0
     for doc_id, doc in enumerate(docs):
         if (doc_id % 2) != want_rem:
+            continue
+        if exclude_doc_ids and doc_id in exclude_doc_ids:
             continue
         if len(probes) >= max_probes:
             break
@@ -1123,7 +1127,8 @@ def evaluate_transfer_suite(
                 ks_alt_hits.append(1.0 if pred_alt == tgt_alt else 0.0)
                 ks_both_ok.append(1.0 if (pred == tgt and pred_alt == tgt_alt) else 0.0)
                 if tgt != tgt_alt:
-                    s_val = (float(lp[tgt].item()) - float(lp[tgt_alt].item())) + (float(lp_alt[tgt_alt].item()) - float(lp_alt[tgt].item()))
+                    # Astra idea_009 / idea_010 exact per-query log-odds `S = 0.5 * [(lp1[v1]-lp1[v2]) + (lp2[v2]-lp2[v1])]`
+                    s_val = 0.5 * ((float(lp[tgt].item()) - float(lp[tgt_alt].item())) + (float(lp_alt[tgt_alt].item()) - float(lp_alt[tgt].item())))
                     ks_log_odds_S_list.append(s_val)
 
         k_vis = int(episodes[0].get("num_keys", 8))
@@ -1140,6 +1145,7 @@ def evaluate_transfer_suite(
         }
         if obs_hits:
             entry["obsolete_rate_pct"] = round(100.0 * float(np.mean(obs_hits)), 2)
+            entry["per_ctx_obs"] = obs_hits
         if fp_missing:
             entry["missing_fpr_pct"] = round(100.0 * float(np.mean(fp_missing)), 2)
         if swap_both_ok:
@@ -1345,13 +1351,15 @@ def evaluate_gate_ablation(
     model: CrowdV17Anchor,
     eval_sets: dict[str, list[torch.LongTensor]],
     cal_batches: list[torch.LongTensor],
+    cal_source_meta: dict[str, Any],
     ablation_suite: dict[str, list[dict[str, Any]]],
     vocab: RetrievalVocab,
     device: torch.device,
     compute_dtype: torch.dtype,
 ) -> dict[str, Any]:
-    """Astra #006 Item 4: Compare learned GQA gates vs all-ones (`1.0`) vs calibration-mean static
-    per-(layer, loop, head) constants BEFORE deleting the trained model!"""
+    """Astra #006 Item 4 & idea_010: Compare learned GQA gates vs all-ones (`1.0`), unweighted
+    calibration-mean `mean(g)`, AND activation-weighted MSE-optimal constant `c* = sum(g*||a||^2)/sum(||a||^2)`
+    using strictly NON-OVERLAPPING calibration tokens (asserted elementwise disjoint from eval_sets!)."""
     gated_blocks = [
         (name, mod)
         for name, mod in model.named_modules()
@@ -1359,10 +1367,15 @@ def evaluate_gate_ablation(
     ]
     if not gated_blocks:
         return {}
+    # Astra idea_010 falsifier: verify zero elementwise overlap between calibration and General val batches!
+    for cb in cal_batches:
+        for eb in eval_sets.get("general", []):
+            assert not torch.equal(cb, eb), "Calibration batch overlapped General validation batch!"
+
     model.eval()
     use_amp = device.type == "cuda" and compute_dtype in (torch.bfloat16, torch.float16)
 
-    # 1. Record empirical per-(layer, loop, head) gate means on independent calibration tokens!
+    # 1. Record empirical per-(layer, loop, head) gate means AND MSE-optimal c* on disjoint calibration tokens!
     for _, blk in gated_blocks:
         blk._gate_override_mode = None
         blk._gate_recorder = {}
@@ -1371,38 +1384,46 @@ def evaluate_gate_ablation(
         with torch.autocast(device_type=device.type, dtype=compute_dtype, enabled=use_amp):
             _ = model(bx, labels=None, return_logits=False, run_mtp=False)
 
-    gate_means_summary: dict[str, dict[str, list[float]]] = {}
+    unweighted_maps: dict[str, dict[int, torch.Tensor]] = {}
+    weighted_maps: dict[str, dict[int, torch.Tensor]] = {}
+    gate_means_summary: dict[str, dict[str, Any]] = {}
     for bname, blk in gated_blocks:
-        static_map: dict[int, torch.Tensor] = {}
-        layer_summary: dict[str, list[float]] = {}
-        for lidx, vecs in (blk._gate_recorder or {}).items():
-            mean_v = torch.stack(vecs, dim=0).mean(dim=0)
-            static_map[lidx] = mean_v
-            layer_summary[str(lidx)] = [round(float(x), 4) for x in mean_v.tolist()]
-        blk._gate_static_by_loop = static_map
+        rec = blk._gate_recorder or {}
+        assert len(rec) > 0, f"Gated block '{bname}' was NEVER executed during calibration!"
+        u_map: dict[int, torch.Tensor] = {}
+        w_map: dict[int, torch.Tensor] = {}
+        layer_summary: dict[str, Any] = {}
+        for lidx, (g_sum, n_tok, gw_sum, w_sum) in rec.items():
+            mean_u = g_sum / max(1.0, n_tok)
+            mean_w = gw_sum / w_sum.clamp_min(1e-12)
+            u_map[lidx] = mean_u
+            w_map[lidx] = mean_w
+            layer_summary[str(lidx)] = {
+                "mean_g": [round(float(x), 4) for x in mean_u.tolist()],
+                "c_star_mse": [round(float(x), 4) for x in mean_w.tolist()],
+            }
+        unweighted_maps[bname] = u_map
+        weighted_maps[bname] = w_map
         blk._gate_recorder = None
         gate_means_summary[bname] = layer_summary
 
-    def _run_mode(mode_name: str | None) -> dict[str, Any]:
-        for _, blk in gated_blocks:
+    def _run_mode(mode_name: str, static_maps: dict[str, dict[int, torch.Tensor]] | None = None) -> dict[str, Any]:
+        for bname, blk in gated_blocks:
             blk._gate_override_mode = mode_name
+            blk._gate_static_by_loop = static_maps[bname] if static_maps is not None else None
         real_ev = evaluate_real_splits(model, eval_sets, device, compute_dtype)
         rec_ev = evaluate_transfer_suite(model, ablation_suite, vocab, device, compute_dtype)
-        slim_rec = {
-            k: {
-                mk: mv
-                for mk, mv in v.items()
-                if not mk.startswith("per_ctx_")
-            }
-            for k, v in rec_ev.items()
-        }
-        return {"real_val": real_ev, "recall": slim_rec}
+        return {"real_val": real_ev, "recall": rec_ev}
 
+    t_ab0 = time.perf_counter()
     res = {
         "n_gated_blocks": len(gated_blocks),
+        "calibration_source": cal_source_meta,
         "calibration_means": gate_means_summary,
         "all_ones": _run_mode("ones"),
-        "static_cal_mean": _run_mode("static"),
+        "static_cal_mean": _run_mode("static", unweighted_maps),
+        "static_c_star_mse": _run_mode("static", weighted_maps),
+        "ablation_wall_s": round(time.perf_counter() - t_ab0, 1),
     }
     for _, blk in gated_blocks:
         blk._gate_override_mode = None
@@ -1445,6 +1466,8 @@ def compute_2x2_interaction_table(arms: dict[str, Any]) -> dict[str, Any]:
             ("L1024_K8_overwrite", "per_ctx_nll"),
             ("L1024_K8_overwrite", "per_ctx_ks_both_ok"),
             ("L1024_K8_far_broad", "per_ctx_nll"),
+            ("L4096_K8_PRIMARY", "per_ctx_em"),
+            ("L4096_K8_PRIMARY", "per_ctx_ks_both_ok"),
             ("L4096_K8_PRIMARY", "per_ctx_nll"),
             ("L4096_K8_PRIMARY", "per_ctx_nll_y_given_V"),
             ("L4096_K8_PRIMARY", "per_ctx_ks_log_odds_S"),
@@ -1612,13 +1635,30 @@ def main() -> None:
 
     # Strictly disjoint code docs: `dev_calibrate` uses odd docs ONLY, `sweep` uses even docs ONLY!
     code_split = "dev" if args.mode == "dev_calibrate" else "test"
+    exclude_doc_ids: set[int] = set()
+    if args.exclude_code_doc_ids_from:
+        prev_res = json.loads(Path(args.exclude_code_doc_ids_from).read_text(encoding="utf-8"))
+        prev_ids = prev_res.get("code_probe_doc_ids")
+        if prev_ids:
+            exclude_doc_ids = {int(x) for x in prev_ids}
+        else:
+            # Reconstruct exact prior doc IDs from prior seed if `code_probe_doc_ids` wasn't saved!
+            prev_seed = int(prev_res.get("config", {}).get("seed", 42))
+            prev_eval_seed = int(prev_res.get("config", {}).get("eval_seed", -1))
+            p_es = prev_seed if prev_eval_seed < 0 else prev_eval_seed
+            prev_probes = build_natural_code_recall_probes(data_dir / "code_val.bin", split=code_split, max_probes=80, seed=p_es + 777)
+            exclude_doc_ids = {int(pr["doc_id"]) for pr in prev_probes}
     code_probes = build_natural_code_recall_probes(
         data_dir / "code_val.bin",
         split=code_split,
         max_probes=80,
         seed=eff_eval_seed + 777,
         doc_offset=args.code_doc_offset,
+        exclude_doc_ids=exclude_doc_ids if exclude_doc_ids else None,
     )
+    code_probe_doc_ids = [int(pr["doc_id"]) for pr in code_probes]
+    if exclude_doc_ids:
+        assert set(code_probe_doc_ids).isdisjoint(exclude_doc_ids), "Disjoint code panel overlap!"
     manifest_hash = compute_eval_manifest_hash(dev_suite, transfer_suite, code_probes)
     print(
         f"=== Track 1B/1C Manifest {manifest_hash[:12]} | mode={args.mode} | code_split={code_split} ({len(code_probes)} probes) | "
@@ -1658,6 +1698,8 @@ def main() -> None:
         "total_steps": total_steps,
         "tokens_per_step": tok_per_step,
         "n_code_recall_probes": len(code_probes),
+        "code_probe_doc_ids": code_probe_doc_ids,
+        "excluded_code_doc_ids_count": len(exclude_doc_ids),
         "arms": {},
     }
 
@@ -1828,10 +1870,19 @@ def main() -> None:
                     flush=True,
                 )
 
+            train_eval_wall_s = round(time.perf_counter() - t_wall0, 1)
             gate_ablation_res = None
             if args.gate_ablation and cfg.gqa_output_gate:
-                cal_stream = Uint16ShardStream(data_dir / "general_val.bin", seq_len=args.seq_len, seed=12345)
-                cal_batches = cal_stream.sequential_batches(args.batch_size, max_batches=6)
+                # Astra idea_010: strictly NON-OVERLAPPING calibration batches (val batches [16:22], NEVER [0:6]!)
+                val_cal_stream = Uint16ShardStream(data_dir / "general_val.bin", seq_len=args.seq_len, seed=9999)
+                all_val_22 = val_cal_stream.sequential_batches(args.batch_size, max_batches=22)
+                if len(all_val_22) >= 22:
+                    cal_batches = all_val_22[16:22]
+                    cal_meta = {"file": "general_val.bin", "batch_slice": [16, 22], "n_tokens": 6 * args.batch_size * args.seq_len}
+                else:
+                    tr_cal_stream = Uint16ShardStream(data_dir / "general_train.bin", seq_len=args.seq_len, seed=77777)
+                    cal_batches = [tr_cal_stream.sample_batch(args.batch_size) for _ in range(6)]
+                    cal_meta = {"file": "general_train.bin", "sampled_seed": 77777, "n_tokens": 6 * args.batch_size * args.seq_len}
                 abl_suite = {
                     "dev_8k_near256_seen_delim": dev_suite["dev_8k_near256_seen_delim"],
                     "dev_8k_comp_2x2": dev_suite["dev_8k_comp_2x2"],
@@ -1839,15 +1890,16 @@ def main() -> None:
                     "L1024_K8_overwrite": transfer_suite["L1024_K8_overwrite"],
                     "L4096_K8_PRIMARY": transfer_suite["L4096_K8_PRIMARY"],
                 }
-                gate_ablation_res = evaluate_gate_ablation(model, eval_sets, cal_batches, abl_suite, vocab, device, compute_dtype)
+                gate_ablation_res = evaluate_gate_ablation(model, eval_sets, cal_batches, cal_meta, abl_suite, vocab, device, compute_dtype)
                 print(
-                    f"  -> GATE ABLATION [{arm_name}]: "
+                    f"  -> GATE ABLATION [{arm_name}] ({gate_ablation_res['ablation_wall_s']}s): "
                     f"ones gen={gate_ablation_res['all_ones']['real_val']['general']['ce']:.4f} "
                     f"code={gate_ablation_res['all_ones']['real_val']['code']['ce']:.4f} "
                     f"comp2x2={gate_ablation_res['all_ones']['recall']['dev_8k_comp_2x2']['comp_all4_em_pct']}% | "
-                    f"static gen={gate_ablation_res['static_cal_mean']['real_val']['general']['ce']:.4f} "
-                    f"code={gate_ablation_res['static_cal_mean']['real_val']['code']['ce']:.4f} "
-                    f"comp2x2={gate_ablation_res['static_cal_mean']['recall']['dev_8k_comp_2x2']['comp_all4_em_pct']}%",
+                    f"static_mean gen={gate_ablation_res['static_cal_mean']['real_val']['general']['ce']:.4f} "
+                    f"comp2x2={gate_ablation_res['static_cal_mean']['recall']['dev_8k_comp_2x2']['comp_all4_em_pct']}% | "
+                    f"c*_mse gen={gate_ablation_res['static_c_star_mse']['real_val']['general']['ce']:.4f} "
+                    f"comp2x2={gate_ablation_res['static_c_star_mse']['recall']['dev_8k_comp_2x2']['comp_all4_em_pct']}%",
                     flush=True,
                 )
 
@@ -1857,7 +1909,8 @@ def main() -> None:
                 "synth_micro_frac": round(synth_micros / max(1, synth_micros + real_micros), 5),
                 "synth_step_clip_rate": round(synth_clipped / max(1, synth_steps), 4),
                 "real_step_clip_rate": round(real_clipped / max(1, real_steps), 4),
-                "total_wall_s": round(time.perf_counter() - t_wall0, 1),
+                "total_wall_s": train_eval_wall_s,
+                "ablation_wall_s": gate_ablation_res["ablation_wall_s"] if gate_ablation_res else 0.0,
                 "curve": curve,
                 "mid_recall": mid_recall,
                 "dev_recall": dev_res,
