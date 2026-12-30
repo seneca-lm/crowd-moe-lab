@@ -84,6 +84,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--exclude-code-doc-ids-from", type=str, default="", help="Optional prior results.json whose code_probe_doc_ids are strictly excluded for disjoint second panel (Astra idea_010!)")
     p.add_argument("--dense-ce-milestones", action=argparse.BooleanOptionalAction, default=False, help="Log real val CE every 1M tokens from 12M..20M for honest crossing")
     p.add_argument("--gate-ablation", action=argparse.BooleanOptionalAction, default=False, help="Before deleting model, ablate learned GQA gates vs all-ones, static mean, and MSE-optimal activation-weighted c*")
+    p.add_argument("--window-sensitivity", action=argparse.BooleanOptionalAction, default=False, help="Before deleting windowed model, run Astra idea_011 fixed-weight W=480/512/544 inference sensitivity check")
     return p.parse_args()
 
 
@@ -1050,6 +1051,7 @@ def evaluate_transfer_suite(
         em_hits: list[float] = []
         nlls: list[float] = []
         obs_hits: list[float] = []
+        ow_log_odds_list: list[float] = []
         fp_missing: list[float] = []
         swap_both_ok: list[float] = []
         ks_alt_hits: list[float] = []
@@ -1075,14 +1077,30 @@ def evaluate_transfer_suite(
                 qs = ep["comp_queries"]
                 hits4 = []
                 nlls4 = []
+                q_nll_A, q_nll_VA, q_nll_yV, q_pem = [], [], [], []
+                pres_vals = sorted({tok for tok in qs[0]["input_ids"] if tok in val_set})
+                pres_t = torch.tensor(pres_vals, dtype=torch.long, device=device) if pres_vals else None
                 for q in qs:
                     p_q, lp_q, fb = _predict_last(q["input_ids"])
                     bf16_nan_fallbacks += int(fb)
                     t_q = int(q["target_id"])
                     hits4.append(1.0 if p_q == t_q else 0.0)
                     nlls4.append(float(-lp_q[t_q].item()))
+                    if pres_t is not None and t_q in pres_vals:
+                        log_p_A = float(torch.logsumexp(lp_q[val_idx_t], dim=0).item())
+                        lp_pres = lp_q[pres_t]
+                        log_p_V = float(torch.logsumexp(lp_pres, dim=0).item())
+                        q_nll_A.append(-log_p_A)
+                        q_nll_VA.append(-(log_p_V - log_p_A))
+                        q_nll_yV.append(-(float(lp_q[t_q].item()) - log_p_V))
+                        q_pem.append(1.0 if pres_vals[int(lp_pres.argmax().item())] == t_q else 0.0)
                 em_hits.append(float(np.mean(hits4)))
                 nlls.append(float(np.mean(nlls4)))
+                if q_nll_A:
+                    nll_in_A_list.append(float(np.mean(q_nll_A)))
+                    nll_V_given_A_list.append(float(np.mean(q_nll_VA)))
+                    nll_y_given_V_list.append(float(np.mean(q_nll_yV)))
+                    pres_val_em_list.append(float(np.mean(q_pem)))
                 comp_all4_hits.append(1.0 if all(h == 1.0 for h in hits4) else 0.0)
                 # (a0,b0)&(a1,b0) tests switching A; (a0,b0)&(a0,b1) tests switching B!
                 comp_switch_a_hits.append(1.0 if (hits4[0] == 1.0 and hits4[2] == 1.0) else 0.0)
@@ -1110,7 +1128,9 @@ def evaluate_transfer_suite(
             if "last_binding_val" in ep:
                 last_bind_baseline.append(1.0 if int(ep["last_binding_val"]) == tgt else 0.0)
             if "obsolete_id" in ep:
-                obs_hits.append(1.0 if pred == int(ep["obsolete_id"]) else 0.0)
+                obs_id = int(ep["obsolete_id"])
+                obs_hits.append(1.0 if pred == obs_id else 0.0)
+                ow_log_odds_list.append(float(lp[tgt].item()) - float(lp[obs_id].item()))
             if tgt != vocab.missing_tok:
                 fp_missing.append(1.0 if pred == vocab.missing_tok else 0.0)
             if "new_target_id" in ep:
@@ -1146,6 +1166,8 @@ def evaluate_transfer_suite(
         if obs_hits:
             entry["obsolete_rate_pct"] = round(100.0 * float(np.mean(obs_hits)), 2)
             entry["per_ctx_obs"] = obs_hits
+            entry["ow_latest_vs_obs_log_odds"] = round(float(np.mean(ow_log_odds_list)), 4)
+            entry["per_ctx_ow_log_odds"] = [round(x, 4) for x in ow_log_odds_list]
         if fp_missing:
             entry["missing_fpr_pct"] = round(100.0 * float(np.mean(fp_missing)), 2)
         if swap_both_ok:
@@ -1154,6 +1176,7 @@ def evaluate_transfer_suite(
             entry["shuffled_old_target_em_pct"] = entry["exact_match_pct"]
             entry["shuffled_new_target_em_pct"] = round(100.0 * float(np.mean(shuf_new_hits)), 2)
         if comp_all4_hits:
+            entry["comp_mean_query_em_pct"] = entry["exact_match_pct"]
             entry["comp_all4_em_pct"] = round(100.0 * float(np.mean(comp_all4_hits)), 2)
             entry["comp_switch_a_both_pct"] = round(100.0 * float(np.mean(comp_switch_a_hits)), 2)
             entry["comp_switch_b_both_pct"] = round(100.0 * float(np.mean(comp_switch_b_hits)), 2)
@@ -1462,10 +1485,16 @@ def compute_2x2_interaction_table(arms: dict[str, Any]) -> dict[str, Any]:
         block: dict[str, Any] = {}
         for cond, key in [
             ("L1024_K8_comp_2x2", "per_ctx_nll"),
+            ("L1024_K8_comp_2x2", "per_ctx_em"),
             ("L1024_K8_comp_2x2", "per_ctx_comp_all4"),
             ("L1024_K8_overwrite", "per_ctx_nll"),
             ("L1024_K8_overwrite", "per_ctx_ks_both_ok"),
+            ("L1024_K8_overwrite", "per_ctx_obs"),
+            ("L1024_K8_overwrite", "per_ctx_ow_log_odds"),
+            ("L1024_K8_far_broad", "per_ctx_em"),
             ("L1024_K8_far_broad", "per_ctx_nll"),
+            ("L1024_K32_far_broad", "per_ctx_em"),
+            ("L1024_K32_far_broad", "per_ctx_nll"),
             ("L4096_K8_PRIMARY", "per_ctx_em"),
             ("L4096_K8_PRIMARY", "per_ctx_ks_both_ok"),
             ("L4096_K8_PRIMARY", "per_ctx_nll"),
@@ -1887,6 +1916,8 @@ def main() -> None:
                     "dev_8k_near256_seen_delim": dev_suite["dev_8k_near256_seen_delim"],
                     "dev_8k_comp_2x2": dev_suite["dev_8k_comp_2x2"],
                     "L1024_K8_comp_2x2": transfer_suite["L1024_K8_comp_2x2"],
+                    "L1024_K8_far_broad": transfer_suite["L1024_K8_far_broad"],
+                    "L1024_K32_far_broad": transfer_suite["L1024_K32_far_broad"],
                     "L1024_K8_overwrite": transfer_suite["L1024_K8_overwrite"],
                     "L4096_K8_PRIMARY": transfer_suite["L4096_K8_PRIMARY"],
                 }
@@ -1903,6 +1934,31 @@ def main() -> None:
                     flush=True,
                 )
 
+            window_sens_res = None
+            if args.window_sensitivity and cfg.core_gqa_window_by_loop is not None:
+                # Astra idea_011: fixed-weight inference-only W=480/512/544 intervention on identical twin bodies!
+                orig_wins = cfg.core_gqa_window_by_loop
+                ws_suite = {
+                    k: transfer_suite[k]
+                    for k in ("L1024_K8_twin_502_512", "L1024_K8_twin_504_514", "L1024_K8_twin_508_518", "L1024_K8_twin_510_520")
+                }
+                ws_out: dict[str, Any] = {"orig_windows": list(orig_wins), "by_W": {}}
+                for w_test in (480, 512, 544, 1024):
+                    new_wins = tuple(w_test if w > 0 else 0 for w in orig_wins)
+                    model.config.core_gqa_window_by_loop = new_wins
+                    ev_w = evaluate_transfer_suite(model, ws_suite, vocab, device, compute_dtype)
+                    ws_out["by_W"][str(w_test)] = {
+                        ck: {
+                            "in_em": cv["in_window_em_pct"],
+                            "out_em": cv["out_window_em_pct"],
+                            "nll_in": cv["answer_nll"],
+                        }
+                        for ck, cv in ev_w.items()
+                    }
+                model.config.core_gqa_window_by_loop = orig_wins
+                window_sens_res = ws_out
+                print(f"  -> WINDOW SENSITIVITY [{arm_name}]: {json.dumps(ws_out['by_W'])}", flush=True)
+
             all_results["arms"][arm_name] = {
                 "param_breakdown": p_info,
                 "init_stats": init_stats,
@@ -1917,6 +1973,7 @@ def main() -> None:
                 "transfer_recall": transfer_res,
                 "natural_code_recall": code_recall_res,
                 "gate_ablation": gate_ablation_res,
+                "window_sensitivity": window_sens_res,
             }
             (out_dir / "results.json").write_text(json.dumps(all_results, indent=2), encoding="utf-8")
             del model, opt
