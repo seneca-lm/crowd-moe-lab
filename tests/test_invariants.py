@@ -878,6 +878,7 @@ def test_18_arch_recall_no_shortcut_invariants() -> None:
 def test_19_idea009_nll_decomp_combo_init_and_gate_override():
     """Verifies Astra idea_009 3-term NLL identity, key-blind S==0, combo arm shared init, and gate ablation override."""
     import math
+    import numpy as np
     from bench.run_v18_arch_recall_lab import (
         RetrievalVocab,
         build_arm_config,
